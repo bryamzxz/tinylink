@@ -39,6 +39,18 @@ below says what ran on the host, in QEMU and on the sensor.
 
 <!-- 1.4.x entries: newest first -->
 
+#### 1.4.4 — MapResponse parser: `jsmn_skip` inline again
+
+- With the `CapMap` scan calling it too, `-O2` outlined the one-line
+  `jsmn_skip` wrapper (`jsmn_skip.constprop`, a 32-B frame on every
+  value skip, the deepest parse path included). `always_inline` restores
+  the direct `jsmn_skip_d` calls.
+- **Measured** against 1.4.0 with the three netmap steps in: every
+  task's static worst-case stack is byte-identical (`tools/stack_worst.py`:
+  long-poll 5 232 B, DERP 5 248 B, `wg_rx` 5 728 B); `.dram0.bss`,
+  `.dram0.data` and IRAM unchanged; `.flash.text` +772 B,
+  `.flash.rodata` +240 B; 0 warnings; the IRAM access check passes.
+
 #### 1.4.3 — warm start: the record keeps the peer's handshake kind
 
 - The warm start (1.3.9) sends the session's first INIT from the NVS
