@@ -28,6 +28,7 @@ esp_err_t ref_mapresp_parse(const char *json, size_t json_len, tl_netmap_t *out)
 
 static int stream_suite(void);
 static int test_nodecap(void);
+static int test_nodecap_patch(void);
 
 static const char *kStub =
 "{"
@@ -568,6 +569,7 @@ int main(void)
     }
 
     if (test_nodecap() != 0) return 1;
+    if (test_nodecap_patch() != 0) return 1;
     if (stream_suite() != 0) return 1;
 
     printf("ALL OK\n");
@@ -800,6 +802,139 @@ static int test_nodecap(void)
         } peer_before_t;
         const int ok = sizeof(tl_peer_t) == sizeof(peer_before_t);
         printf("[nodecap/tl_peer_t-same-size] %s\n", ok ? "OK" : "FAIL");
+        if (!ok) f = 1;
+    }
+    return f;
+}
+
+/* --- PeersChangedPatch Cap / CapMap (capver 152) ------------------------
+ * upstream map.go: `if pc.Cap != 0` → Cap replaced; `if pc.CapMap != nil`
+ * → CapMap replaced whole. JSON null / absent = nil = unchanged. */
+
+/* One PeersChangedPatch array → the frame (static, reused). */
+static const tl_netmap_t *patch_frame(const char *entries)
+{
+    static char js[2048];
+    static tl_netmap_t nm;
+    const int n = snprintf(js, sizeof(js), "{\"PeersChangedPatch\":[%s]}", entries);
+    if (n < 0 || (size_t)n >= sizeof(js) || mapresp_parse(js, (size_t)n, &nm) != ESP_OK) {
+        memset(&nm, 0x5a, sizeof(nm));
+    }
+    return &nm;
+}
+
+/* `entries` → exactly one kept patch for NodeID 7 with these Cap fields. */
+static int patch_is(const char *name, const char *entries, unsigned cap, bool has_cap_map,
+                    bool no_hybrid)
+{
+    const tl_netmap_t *nm = patch_frame(entries);
+    const tl_peer_patch_t *pc = &nm->patches[0];
+    if (nm->n_patches != 1 || nm->patches_overflow || pc->id != 7 || pc->cap != cap ||
+        pc->has_cap_map != has_cap_map || pc->no_hybrid != no_hybrid) {
+        printf("[%s] FAIL n=%zu cap=%u has=%d no=%d\n", name, nm->n_patches, (unsigned)pc->cap,
+               pc->has_cap_map, pc->no_hybrid);
+        return 1;
+    }
+    printf("[%s] OK\n", name);
+    return 0;
+}
+
+/* `entries` → nothing kept, no overflow. */
+static int patch_none(const char *name, const char *entries)
+{
+    const tl_netmap_t *nm = patch_frame(entries);
+    if (nm->n_patches != 0 || nm->patches_overflow) {
+        printf("[%s] FAIL n=%zu\n", name, nm->n_patches);
+        return 1;
+    }
+    printf("[%s] OK\n", name);
+    return 0;
+}
+
+static int test_nodecap_patch(void)
+{
+    int f = 0;
+    f |= patch_is("patchcap/cap", "{\"NodeID\":7,\"Cap\":152}", 152, false, false);
+    f |= patch_is("patchcap/capmap-with-key",
+                  "{\"NodeID\":7,\"CapMap\":{\"x\":[1]," DISABLE_KEY ":null}}", 0, true, true);
+    f |= patch_is("patchcap/capmap-without-key-clears",
+                  "{\"NodeID\":7,\"CapMap\":{\"suggest-exit-node\":null}}", 0, true, false);
+    f |= patch_is("patchcap/capmap-empty-clears", "{\"NodeID\":7,\"CapMap\":{}}", 0, true, false);
+    f |= patch_is("patchcap/cap-and-capmap",
+                  "{\"NodeID\":7,\"CapMap\":{" DISABLE_KEY ":[]},\"Cap\":160}", 160, true, true);
+    /* Unchanged: Cap 0 / null, CapMap null, absent — nothing to keep. */
+    f |= patch_none("patchcap/cap-0-unchanged", "{\"NodeID\":7,\"Cap\":0}");
+    f |= patch_none("patchcap/cap-null-unchanged", "{\"NodeID\":7,\"Cap\":null}");
+    f |= patch_none("patchcap/capmap-null-unchanged", "{\"NodeID\":7,\"CapMap\":null}");
+    f |= patch_none("patchcap/capmap-reset-by-null",
+                    "{\"NodeID\":7,\"CapMap\":{" DISABLE_KEY ":null},\"CapMap\":null}");
+    f |= patch_none("patchcap/online-lastseen-still-ignored",
+                    "{\"NodeID\":7,\"Online\":true,\"LastSeen\":\"2026-12-01T10:00:00Z\","
+                    "\"KeyExpiry\":\"2027-01-01T00:00:00Z\"}");
+    /* Malformed: that field unchanged (logged); the rest of the entry
+     * stands, an entry left with nothing is not kept. */
+    f |= patch_none("patchcap/cap-malformed-unchanged", "{\"NodeID\":7,\"Cap\":\"152\"}");
+    f |= patch_none("patchcap/capmap-malformed-unchanged",
+                    "{\"NodeID\":7,\"CapMap\":[" DISABLE_KEY "]}");
+    {
+        const tl_netmap_t *nm = patch_frame("{\"NodeID\":7,\"CapMap\":\"x\",\"Cap\":-1,\"DERPRegion\":3}");
+        const int ok = nm->n_patches == 1 && nm->patches[0].derp_region == 3 &&
+                       nm->patches[0].cap == 0 && !nm->patches[0].has_cap_map;
+        printf("[patchcap/malformed-rest-of-entry-kept] %s\n", ok ? "OK" : "FAIL");
+        if (!ok) f = 1;
+    }
+    f |= patch_is("patchcap/capmap-malformed-keeps-earlier",
+                  "{\"NodeID\":7,\"CapMap\":{" DISABLE_KEY ":null},\"CapMap\":true}", 0, true, true);
+    /* Same NodeID twice: later Cap / CapMap win, absent ones do not erase. */
+    f |= patch_is("patchcap/fold-later-wins",
+                  "{\"NodeID\":7,\"Cap\":150,\"CapMap\":{" DISABLE_KEY ":null}},"
+                  "{\"NodeID\":7,\"Cap\":152,\"CapMap\":{}}", 152, true, false);
+    f |= patch_is("patchcap/fold-absent-keeps",
+                  "{\"NodeID\":7,\"Cap\":152,\"CapMap\":{" DISABLE_KEY ":null}},"
+                  "{\"NodeID\":7,\"DERPRegion\":2},{\"NodeID\":7,\"CapMap\":null,\"Cap\":0}",
+                  152, true, true);
+    /* Cap-only entries count toward the per-frame cap now. */
+    {
+        const tl_netmap_t *nm = patch_frame(
+            "{\"NodeID\":1,\"Cap\":152},{\"NodeID\":2,\"Cap\":152},{\"NodeID\":3,\"CapMap\":{}},"
+            "{\"NodeID\":4,\"Cap\":152},{\"NodeID\":5,\"Cap\":152}");
+        const int ok = nm->n_patches == TL_MAX_PEER_PATCHES && nm->patches_overflow;
+        printf("[patchcap/cap-patches-count-toward-overflow] %s\n", ok ? "OK" : "FAIL");
+        if (!ok) f = 1;
+    }
+
+    /* Applied to a table peer (tinylink.c merge_peers' patch step) and the
+     * kind it gives, through a peer's life: v1.104 → upgraded to v1.106 →
+     * control's panic switch on → off → patches that change nothing. */
+    {
+        tl_peer_t p;
+        memset(&p, 0, sizeof(p));
+        p.id = 7;
+        p.cap = 148;
+        int ok = !tl_peer_wants_hybrid(&p, 152);
+        const tl_netmap_t *nm = patch_frame("{\"NodeID\":7,\"Cap\":152}");
+        ok &= tl_peer_patch_cap(&p, &nm->patches[0]) && p.cap == 152 && tl_peer_wants_hybrid(&p, 152);
+        ok &= !tl_peer_patch_cap(&p, &nm->patches[0]);          /* the same again: no change */
+        nm = patch_frame("{\"NodeID\":7,\"CapMap\":{" DISABLE_KEY ":null}}");
+        ok &= tl_peer_patch_cap(&p, &nm->patches[0]) && p.no_hybrid && p.cap == 152 &&
+              !tl_peer_wants_hybrid(&p, 152);
+        nm = patch_frame("{\"NodeID\":7,\"DERPRegion\":4}");     /* no Cap / CapMap: untouched */
+        ok &= !tl_peer_patch_cap(&p, &nm->patches[0]) && p.no_hybrid;
+        nm = patch_frame("{\"NodeID\":7,\"CapMap\":{\"other\":null}}");
+        ok &= tl_peer_patch_cap(&p, &nm->patches[0]) && !p.no_hybrid && tl_peer_wants_hybrid(&p, 152);
+        nm = patch_frame("{\"NodeID\":7,\"Cap\":151}");          /* a downgrade */
+        ok &= tl_peer_patch_cap(&p, &nm->patches[0]) && !tl_peer_wants_hybrid(&p, 152);
+        printf("[patchcap/apply-kind-transitions] %s\n", ok ? "OK" : "FAIL");
+        if (!ok) f = 1;
+    }
+    /* No growth. */
+    {
+        typedef struct {
+            uint64_t id; bool hk; uint8_t a[32]; bool hd; uint8_t b[32]; bool he; size_t ne;
+            tl_endpoint_t e[TL_MAX_PEER_ENDPOINTS]; int d;
+        } patch_before_t;
+        const int ok = sizeof(tl_peer_patch_t) == sizeof(patch_before_t);
+        printf("[patchcap/tl_peer_patch_t-same-size] %s\n", ok ? "OK" : "FAIL");
         if (!ok) f = 1;
     }
     return f;
@@ -1074,6 +1209,11 @@ static void build_fixtures(void)
         "\"https://tailscale.com/cap/disable-hybrid-handshakes\":[],\"b\":\"s\\\"}\"}},"
         "{\"ID\":12,\"Cap\":160,\"CapMap\":null},{\"ID\":13,\"Cap\":\"152\",\"CapMap\":[1]},"
         "{\"ID\":14,\"CapMap\":{},\"Cap\":99999}]}");
+    fix_add_str("m18/patch-cap-capmap",
+        "{\"PeersChangedPatch\":[{\"NodeID\":7004242,\"Cap\":152},"
+        "{\"NodeID\":7004243,\"CapMap\":{\"https://tailscale.com/cap/disable-hybrid-handshakes\":null,\"x\":[1]}},"
+        "{\"NodeID\":7004244,\"CapMap\":{}},{\"NodeID\":7004245,\"CapMap\":null,\"Online\":true},"
+        "{\"NodeID\":7004243,\"Cap\":\"153\",\"DERPRegion\":16}]}");
     /* The unit-test stubs above, as frames. */
     fix_add_str("stub/one-peer", kStub);
     fix_add_str("stub/expired-self",

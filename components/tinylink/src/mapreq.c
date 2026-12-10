@@ -524,15 +524,16 @@ static void elem_removed(const char *v, size_t vlen, tl_netmap_t *out)
 }
 
 /* One tailcfg.PeerChange object → tl_peer_patch_t. Fields tinylink does
- * not consume (Cap, CapMap, KeySignature, Online, LastSeen, KeyExpiry)
- * are skipped. A malformed Key/DiscoKey leaves that field unset rather
- * than publishing a partial key. */
+ * not consume (KeySignature, Online, LastSeen, KeyExpiry) are skipped. A
+ * malformed Key/DiscoKey leaves that field unset rather than publishing a
+ * partial key; a malformed Cap / CapMap leaves it unchanged (logged). */
 static void parse_one_patch(const char *js, const jsmntok_t *toks,
                             int obj_idx, tl_peer_patch_t *pc)
 {
     int n = toks[obj_idx].size;
     int next = obj_idx + 1;
     memset(pc, 0, sizeof(*pc));
+    int r;
     for (int k = 0; k < n; k++) {
         const jsmntok_t *key = &toks[next];
         int val_idx = next + 1;
@@ -541,6 +542,15 @@ static void parse_one_patch(const char *js, const jsmntok_t *toks,
             char buf[24];
             if (tok_copy(js, val, buf, sizeof(buf)) > 0) {
                 pc->id = strtoull(buf, NULL, 10);
+            }
+        } else if ((r = tl_nodecap_patch(js, toks, next, pc)) != TL_NODECAP_NONE) {
+            /* Capver 152: the peer's handshake kind may change (netmap.h
+             * has the patch semantics, tl_nodecap.h the parse). */
+            if (r == TL_NODECAP_BAD) {
+#ifdef ESP_PLATFORM
+                ESP_LOGW(TAG, "PeersChangedPatch: malformed %.*s — left unchanged",
+                         key->end - key->start, js + key->start);
+#endif
             }
         } else if (tok_eq(js, key, "DERPRegion") && val->type == JSMN_PRIMITIVE) {
             char buf[12];
@@ -566,8 +576,8 @@ static void parse_one_patch(const char *js, const jsmntok_t *toks,
 
 /* PeersChangedPatch element: one tailcfg.PeerChange object, one
  * sub-parse. Only entries touching Key / DiscoKey / Endpoints /
- * DERPRegion are kept (one per NodeID); they are applied in tinylink.c
- * merge_peers. More than TL_MAX_PEER_PATCHES distinct relevant NodeIDs
+ * DERPRegion / Cap / CapMap are kept (one per NodeID); they are applied in
+ * tinylink.c merge_peers. More than TL_MAX_PEER_PATCHES distinct relevant NodeIDs
  * raise patches_overflow → the caller recycles the stream for a full map
  * instead of applying a partial delta. */
 static void elem_patch(const char *v, size_t vlen, tl_netmap_t *out, int *peak)
@@ -579,12 +589,15 @@ static void elem_patch(const char *v, size_t vlen, tl_netmap_t *out, int *peak)
     }
     tl_peer_patch_t pc;
     parse_one_patch(v, s_toks, 0, &pc);
-    /* Online / LastSeen / KeyExpiry / Cap-only entries carry nothing
-     * the data plane uses — headscale sends one per peer (dis)connect
-     * and folds a tick's worth into one frame, so counting them would
-     * overflow the cap and recycle the stream for nothing. */
+    /* Online / LastSeen / KeyExpiry-only entries carry nothing the data
+     * plane uses — headscale sends one per peer (dis)connect and folds a
+     * tick's worth into one frame, so counting them would overflow the cap
+     * and recycle the stream for nothing. Cap / CapMap ones pick the
+     * handshake kind since capver 152 (rare: a peer's upgrade, a policy
+     * change; headscale resends the whole node for a new Cap). */
     if (pc.id == 0 ||
-        !(pc.has_key || pc.has_disco || pc.has_endpoints || pc.derp_region != 0)) {
+        !(pc.has_key || pc.has_disco || pc.has_endpoints || pc.derp_region != 0 ||
+          tl_nodecap_patch_kept(&pc))) {
         return;
     }
     /* Same NodeID twice in one frame: fold into the first entry, later
@@ -601,6 +614,7 @@ static void elem_patch(const char *v, size_t vlen, tl_netmap_t *out, int *peak)
             memcpy(d->endpoints, pc.endpoints, sizeof(d->endpoints));
         }
         if (pc.derp_region != 0) d->derp_region = pc.derp_region;
+        tl_nodecap_patch_fold(d, &pc);
         return;
     }
     if (out->n_patches >= TL_MAX_PEER_PATCHES) {

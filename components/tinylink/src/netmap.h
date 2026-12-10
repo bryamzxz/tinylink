@@ -115,7 +115,17 @@ typedef struct {
  * the caller's table (upstream map.go updatePeersStateFromResponse);
  * a patch for an unknown NodeID is ignored, like upstream. headscale
  * sends peer endpoint/DERP changes (59f3ff12) and peer re-logins /
- * tailscaled restarts (Key / DiscoKey, NodeKeyRotated) this way. */
+ * tailscaled restarts (Key / DiscoKey, NodeKeyRotated) this way.
+ *
+ * Cap / CapMap (capver 152) as upstream applies them (control/controlclient
+ * map.go, v1.106.4): `Cap` "if non-zero, the capability version has
+ * changed" → cap 0 = unchanged; `CapMap` "if non-nil, the capability map
+ * has changed" → replaced whole. Absent or null is Go's nil map: unchanged
+ * (has_cap_map false). An object, `{}` included, replaces it: has_cap_map,
+ * and no_hybrid = the new map holds TL_CAP_DISABLE_HYBRID — so `{}` or a
+ * map without the key clears a flag the peer had. (Go servers never send
+ * `{}` here, omitempty drops it; a CapMap emptied for good comes as a whole
+ * node.) Both new fields sit in padding: the struct does not grow. */
 typedef struct {
     uint64_t      id;                              /* NodeID */
     bool          has_key;
@@ -123,9 +133,12 @@ typedef struct {
     bool          has_disco;
     uint8_t       disco_pub[TINYLINK_KEY_LEN];
     bool          has_endpoints;                   /* Endpoints present → replace */
+    bool          has_cap_map;                     /* CapMap present → replace */
     size_t        n_endpoints;
     tl_endpoint_t endpoints[TL_MAX_PEER_ENDPOINTS];
     int           derp_region;                     /* 0 = unchanged */
+    uint16_t      cap;                             /* 0 = unchanged */
+    bool          no_hybrid;                       /* meaningful with has_cap_map */
 } tl_peer_patch_t;
 
 /* tailcfg.DERPNode. ipv4 / stun_port (round 1.3.5) let the boot reach the
@@ -206,6 +219,27 @@ static inline bool tl_peer_hybrid_capable(const tl_peer_t *p)
 static inline bool tl_peer_wants_hybrid(const tl_peer_t *p, uint32_t self_capver)
 {
     return self_capver >= TL_HYBRID_MIN_CAPVER && tl_peer_hybrid_capable(p);
+}
+
+/* A PeersChangedPatch entry's Cap / CapMap applied to the peer it names
+ * (upstream map.go: `if pc.Cap != 0`, `if pc.CapMap != nil`), for
+ * tinylink.c merge_peers next to Key / DiscoKey / Endpoints / DERPRegion.
+ * True when either moved — "the table changed". What kind that implies is
+ * tl_peer_wants_hybrid's; upstream applies a kind change to the next
+ * handshake (SyncDevicePeer → SetHybridHandshake), a running session
+ * stays. */
+static inline bool tl_peer_patch_cap(tl_peer_t *p, const tl_peer_patch_t *pc)
+{
+    bool changed = false;
+    if (pc->cap != 0 && p->cap != pc->cap) {
+        p->cap = pc->cap;
+        changed = true;
+    }
+    if (pc->has_cap_map && p->no_hybrid != pc->no_hybrid) {
+        p->no_hybrid = pc->no_hybrid;
+        changed = true;
+    }
+    return changed;
 }
 
 #ifdef __cplusplus

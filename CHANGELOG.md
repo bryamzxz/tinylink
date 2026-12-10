@@ -39,6 +39,25 @@ below says what ran on the host, in QEMU and on the sensor.
 
 <!-- 1.4.x entries: newest first -->
 
+#### 1.4.2 — netmap: `PeersChangedPatch` moves a peer's handshake kind
+
+- A peer upgrades tailscaled to v1.106, or control flips the
+  disable-hybrid switch, while tinylink runs: tailscale.com reports both
+  as `PeersChangedPatch` entries, which the parser dropped as carrying
+  nothing for the data plane. `tl_peer_patch_t` gains `cap`,
+  `has_cap_map` and `no_hybrid` (padding, no growth) with upstream's
+  semantics (`control/controlclient/map.go`): `Cap` 0 or `null` is
+  unchanged; a `CapMap` object, `{}` included, replaces the map whole;
+  `null` or absent is Go's nil map, unchanged. Malformed: unchanged,
+  logged.
+- Such entries are kept like Key / Endpoints ones, fold per NodeID
+  (later wins) and count toward the 4-per-frame cap (over it the stream
+  is recycled for a full netmap, as before). `merge_peers` applies them
+  with `tl_peer_patch_cap()`.
+- `"Cap": null` in a full node is no longer reported as malformed (Go
+  ignores `null` for an int).
+- Host: 2 790 → **2 809 OK**, ASan + UBSan clean. Hardware: see 1.4.4.
+
 #### 1.4.1 — netmap: each peer's capver and its disable-hybrid capability
 
 - `tl_peer_t` gains `cap` (the peer's `Cap`, its CapabilityVersion,
