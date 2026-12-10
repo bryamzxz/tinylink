@@ -11,8 +11,9 @@
 // session ~0.1–0.2 s later. What wg_dataplane_start consumes from that
 // netmap is small and changes rarely: our tailnet address(es) and the
 // one peer the session runs against (select_target_peer) — its NodeID,
-// NodeKey, DiscoKey, endpoints and tailnet addresses. Our keys are in
-// NVS already (keys.c).
+// NodeKey, DiscoKey, endpoints and tailnet addresses, and since capver 152
+// (round M18) the kind of handshake it takes. Our keys are in NVS already
+// (keys.c).
 //
 // The record, NVS `tl_state` / "warm_rec", binary, 108..141 B:
 //
@@ -24,11 +25,27 @@
 //       not used
 //   5   our NodeKey's first 8 bytes, 13 the control key's: a record
 //       written under other keys or for another control plane is ignored
-//   21  n_self (1..2), n_addr (0..2), n_ep (1..4), flags (bit 0: DiscoKey)
+//   21  n_self (1..2), n_addr (0..2), n_ep (1..4), flags (bit 0: DiscoKey;
+//       bit 1, round M18: the peer takes hybrid handshakes)
 //   25  the peer's NodeID, LE64
 //   33  its NodeKey, 65 its DiscoKey (zero without one)
 //   97  n_self × (IPv4, prefix), n_addr × (IPv4, prefix),
 //       n_ep × (IPv4, LE16 port)
+//
+// The handshake kind (capver 152). The session's first INIT goes out from
+// this record, before the netmap, and the peer drops an INIT of the other
+// kind: the record keeps flags bit 1 = tl_peer_hybrid_capable (Cap ≥ 152,
+// no disable-hybrid key in the peer's CapMap), the peer's half of the rule;
+// the data plane adds ours, the capver we advertise (tl_peer_wants_hybrid),
+// so the bit does not depend on TINYLINK_CAPVER. The peer's Cap itself is
+// not kept: tl_warm_peer_to gives the seeded peer TL_HYBRID_MIN_CAPVER or
+// 0, which the rule maps back to the same kind. The version byte stays 1
+// on purpose. A record with bit 1 clear — every record written before this
+// round, and every classical one after it — is the same bytes in both
+// layouts, so an upgrade rewrites nothing unless the kind moved; and a
+// firmware from before this round refuses bit 1 as an unknown flag (strict
+// decode) and boots cold once, so a rollback never sends a classical INIT
+// from a hybrid record.
 //
 // Everything is IPv4 like the rest of the data plane (netmap.h). The
 // strings wg_dataplane_start parses are re-made from it in Go's canonical
@@ -38,11 +55,15 @@
 //
 // Written only from the telemetry task's 60-s housekeeping, only when the
 // content differs from what NVS holds (the timestamp aside): a change of
-// peer, NodeKey or a tailnet address at the next housekeeping, a change
-// of endpoints or DiscoKey alone at most once an hour after the boot's
-// first write (tl_warm_store_due) — those the netmap update absorbs in
-// place at the next boot anyway (endpoint roam, key update), and an
-// endpoint list that churns must not erase a flash sector every minute.
+// peer, NodeKey, a tailnet address or the handshake kind at the next
+// housekeeping, a change of endpoints or DiscoKey alone at most once an
+// hour after the boot's first write (tl_warm_store_due) — those the
+// netmap update absorbs in place at the next boot anyway (endpoint roam,
+// key update), and an endpoint list that churns must not erase a flash
+// sector every minute. The kind is not one of those: a record with the
+// wrong one makes the next boot's warm INITs fail until the netmap, the
+// very wait the warm start removes, and it changes rarely (a peer's
+// upgrade, control's switch).
 //
 // The decisions around it are here too, as a state machine tinylink.c
 // drives with one call per event (tl_warm_sm_*): whether a boot warm-
@@ -73,6 +94,8 @@ extern "C" {
 #define TL_WARM_KEY       "warm_rec"   /* NVS key, namespace tl_state */
 #define TL_WARM_REC_V1    1
 #define TL_WARM_TAG_LEN   8
+#define TL_WARM_F_DISCO   0x01u        /* flags: the peer has a DiscoKey */
+#define TL_WARM_F_HYBRID  0x02u        /* flags: the peer takes hybrid handshakes (M18) */
 #define TL_WARM_HDR       97
 #define TL_WARM_CIDR_LEN  5
 #define TL_WARM_EP_LEN    6
@@ -101,6 +124,7 @@ typedef struct {
     uint8_t        has_disco;
     uint8_t        n_addr;
     uint8_t        n_ep;
+    uint8_t        hybrid;                         /* tl_peer_hybrid_capable (M18) */
     tl_warm_cidr_t addr[TL_MAX_PEER_ADDRESSES];
     tl_warm_ep_t   ep[TL_MAX_PEER_ENDPOINTS];
 } tl_warm_peer_t;
@@ -194,6 +218,7 @@ static inline void tl_warm_peer_from(const tl_peer_t *p, tl_warm_peer_t *out)
         out->has_disco = 1;
         memcpy(out->disco_pub, p->disco_pub, TINYLINK_KEY_LEN);
     }
+    out->hybrid = tl_peer_hybrid_capable(p) ? 1 : 0;
     for (size_t i = 0; i < p->n_addresses && i < TL_MAX_PEER_ADDRESSES; i++) {
         if (tl_warm_cidr_parse(p->addresses[i].str, &out->addr[out->n_addr])) out->n_addr++;
     }
@@ -204,7 +229,8 @@ static inline void tl_warm_peer_from(const tl_peer_t *p, tl_warm_peer_t *out)
 
 /* Back to what wg_dataplane_start takes. HomeDERP is not kept: nothing on
  * the data plane reads it (the relay is our own home region, and DERP
- * routes by NodeKey). */
+ * routes by NodeKey). Nor is the Cap: the kind comes back as the smallest
+ * Cap that gives it (tl_peer_hybrid_capable of the result = `hybrid`). */
 static inline void tl_warm_peer_to(const tl_warm_peer_t *w, tl_peer_t *out)
 {
     memset(out, 0, sizeof(*out));
@@ -214,6 +240,7 @@ static inline void tl_warm_peer_to(const tl_warm_peer_t *w, tl_peer_t *out)
         out->has_disco_pub = true;
         memcpy(out->disco_pub, w->disco_pub, TINYLINK_KEY_LEN);
     }
+    out->cap = w->hybrid ? TL_HYBRID_MIN_CAPVER : 0;
     for (size_t i = 0; i < w->n_addr && i < TL_MAX_PEER_ADDRESSES; i++) {
         tl_warm_cidr_str(&w->addr[i], &out->addresses[i]);
     }
@@ -285,7 +312,8 @@ static inline size_t tl_warm_encode(const tl_warm_rec_t *r, uint8_t *b, size_t c
     b[21] = r->n_self;
     b[22] = r->peer.n_addr;
     b[23] = r->peer.n_ep;
-    b[24] = r->peer.has_disco ? 1 : 0;
+    b[24] = (uint8_t)((r->peer.has_disco ? TL_WARM_F_DISCO : 0) |
+                      (r->peer.hybrid ? TL_WARM_F_HYBRID : 0));
     for (int i = 0; i < 8; i++) b[25 + i] = (uint8_t)(r->peer.id >> (8 * i));
     memcpy(b + 33, r->peer.node_pub, TINYLINK_KEY_LEN);
     if (r->peer.has_disco) {
@@ -316,7 +344,8 @@ static inline bool tl_warm_get_cidr(const uint8_t *b, tl_warm_cidr_t *c)
 /* Strict: the exact length for its counts, every count in range, no
  * unknown flag, a DiscoKey only with its flag, no address tl_ipv4_usable
  * refuses (0/8, 127/8, 224/3), no port 0. A blob of another version, or
- * one NVS truncated or corrupted, reads as no record. */
+ * one NVS truncated or corrupted, reads as no record. A record written
+ * before round M18 (flags bit 1 never set) reads as classical. */
 static inline bool tl_warm_decode(const uint8_t *b, size_t n, tl_warm_rec_t *out)
 {
     if (b == NULL || n < TL_WARM_BLOB_MIN || n > TL_WARM_BLOB_MAX || b[0] != TL_WARM_REC_V1) {
@@ -329,7 +358,8 @@ static inline bool tl_warm_decode(const uint8_t *b, size_t n, tl_warm_rec_t *out
     r.peer.n_ep   = b[23];
     if (r.n_self < 1 || r.n_self > TL_MAX_PEER_ADDRESSES ||
         r.peer.n_addr > TL_MAX_PEER_ADDRESSES ||
-        r.peer.n_ep < 1 || r.peer.n_ep > TL_MAX_PEER_ENDPOINTS || (b[24] & ~1u) != 0 ||
+        r.peer.n_ep < 1 || r.peer.n_ep > TL_MAX_PEER_ENDPOINTS ||
+        (b[24] & ~(TL_WARM_F_DISCO | TL_WARM_F_HYBRID)) != 0 ||
         n != TL_WARM_HDR + TL_WARM_CIDR_LEN * ((size_t)r.n_self + r.peer.n_addr) +
              TL_WARM_EP_LEN * (size_t)r.peer.n_ep) {
         return false;
@@ -337,7 +367,8 @@ static inline bool tl_warm_decode(const uint8_t *b, size_t n, tl_warm_rec_t *out
     for (int i = 0; i < 4; i++) r.written |= (uint32_t)b[1 + i] << (8 * i);
     memcpy(r.self_tag, b + 5, TL_WARM_TAG_LEN);
     memcpy(r.ctl_tag, b + 13, TL_WARM_TAG_LEN);
-    r.peer.has_disco = b[24] & 1u;
+    r.peer.has_disco = (b[24] & TL_WARM_F_DISCO) ? 1 : 0;
+    r.peer.hybrid    = (b[24] & TL_WARM_F_HYBRID) ? 1 : 0;
     for (int i = 0; i < 8; i++) r.peer.id |= (uint64_t)b[25 + i] << (8 * i);
     memcpy(r.peer.node_pub, b + 33, TINYLINK_KEY_LEN);
     memcpy(r.peer.disco_pub, b + 65, TINYLINK_KEY_LEN);
@@ -373,14 +404,22 @@ static inline bool tl_warm_decode(const uint8_t *b, size_t n, tl_warm_rec_t *out
 #define TL_WARM_D_SELF0  0x20u   /* the address the tunnel is attached with */
 #define TL_WARM_D_SELF   0x40u   /* our address list */
 #define TL_WARM_D_IDENT  0x80u   /* our NodeKey / the control key */
+/* The handshake kind the peer takes (M18). 0x400: 0x100 and 0x200 are the
+ * TL_WARM_WHY_* bits that share tl_warm_sm_netmap's `why`. */
+#define TL_WARM_D_KIND   0x400u
 
 /* Changes the running session cannot take in place: the warm start
  * restarts into a cold boot (tinylink.c). The others go through
- * wg_dataplane_update_peers like any netmap update. */
+ * wg_dataplane_update_peers like any netmap update — the kind too: the
+ * table it is handed carries the netmap's Cap / CapMap, and upstream
+ * applies a kind change in place to the next handshake (SyncDevicePeer →
+ * SetHybridHandshake); a warm INIT of the wrong kind was dropped, so that
+ * next handshake is the session's first. */
 #define TL_WARM_RESTART  (TL_WARM_D_PEER | TL_WARM_D_SELF0 | TL_WARM_D_IDENT)
 /* Written to NVS at the next housekeeping; the rest at most hourly. */
 #define TL_WARM_HARD     (TL_WARM_D_PEER | TL_WARM_D_KEY | TL_WARM_D_ADDR | \
-                          TL_WARM_D_SELF0 | TL_WARM_D_SELF | TL_WARM_D_IDENT)
+                          TL_WARM_D_SELF0 | TL_WARM_D_SELF | TL_WARM_D_IDENT | \
+                          TL_WARM_D_KIND)
 
 static inline bool tl_warm_cidr_eq(const tl_warm_cidr_t *a, const tl_warm_cidr_t *b)
 {
@@ -417,6 +456,7 @@ static inline unsigned tl_warm_diff(const tl_warm_rec_t *was, const tl_warm_rec_
         (a->has_disco && memcmp(a->disco_pub, b->disco_pub, TINYLINK_KEY_LEN) != 0)) {
         d |= TL_WARM_D_DISCO;
     }
+    if (a->hybrid != b->hybrid) d |= TL_WARM_D_KIND;
     if (a->n_addr != b->n_addr) d |= TL_WARM_D_ADDR;
     for (unsigned i = 0; i < a->n_addr && i < b->n_addr; i++) {
         if (!tl_warm_cidr_eq(&a->addr[i], &b->addr[i])) d |= TL_WARM_D_ADDR;
@@ -439,6 +479,7 @@ static inline const char *tl_warm_diff_str(unsigned d, char *out, size_t cap)
         { TL_WARM_D_SELF0, "self address" },
         { TL_WARM_D_KEY,   "peer NodeKey" },
         { TL_WARM_D_DISCO, "peer DiscoKey" },
+        { TL_WARM_D_KIND,  "peer handshake kind" },
         { TL_WARM_D_EP,    "peer endpoints" },
         { TL_WARM_D_ADDR,  "peer addresses" },
         { TL_WARM_D_SELF,  "self addresses" },

@@ -39,6 +39,31 @@ below says what ran on the host, in QEMU and on the sensor.
 
 <!-- 1.4.x entries: newest first -->
 
+#### 1.4.3 — warm start: the record keeps the peer's handshake kind
+
+- The warm start (1.3.9) sends the session's first INIT from the NVS
+  record, before the netmap. A v1.106 peer drops an INIT of the wrong
+  kind, so the record says which one the peer takes: flags bit 1 =
+  `tl_peer_hybrid_capable` (the peer's half of the rule; the data plane
+  adds ours, the advertised capver). The peer's `Cap` itself is not
+  kept — a peer moving from 152 to 160 rewrites nothing.
+- The version byte stays 1: every record written by 1.4.0, and every
+  classical one after it, is the same bytes in both layouts. **NVS
+  writes on an upgrade from 1.4.0: none if the session's peer is
+  classical, one (the kind bit) if it reports capver ≥ 152 without the
+  disable key.** A 1.4.0 image flashed back over a hybrid record refuses
+  the unknown flag (strict decode), boots cold once and writes once — a
+  rollback never sends a classical INIT from a hybrid record.
+- A kind change is written at the next 60-s housekeeping, not held back
+  an hour like an endpoint change, and is not a restart: the warm
+  session confirms in place and the netmap's table goes to
+  `wg_dataplane_update_peers`, as upstream applies a kind change to the
+  next handshake.
+- Host: 2 809 → **2 826 OK** (`test_warm`: a frozen 1.4.0 blob reads
+  classical and re-encodes byte for byte; the write count across the
+  upgrade; the in-place confirm; two boots in a row), ASan + UBSan
+  clean. Hardware: see 1.4.4.
+
 #### 1.4.2 — netmap: `PeersChangedPatch` moves a peer's handshake kind
 
 - A peer upgrades tailscaled to v1.106, or control flips the
