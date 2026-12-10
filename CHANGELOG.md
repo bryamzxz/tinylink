@@ -50,6 +50,20 @@ below says what ran on the host, in QEMU and on the sensor.
   long-poll 5 232 B, DERP 5 248 B, `wg_rx` 5 728 B); `.dram0.bss`,
   `.dram0.data` and IRAM unchanged; `.flash.text` +772 B,
   `.flash.rodata` +240 B; 0 warnings; the IRAM access check passes.
+- **Hardware (`06d8fd5` on the sensor, 2026-12-10; still capver 148,
+  classical handshake):** image 758 336 (1.4.0) → **759 424 B**. Three
+  boots. First boot after the flash: the warm INIT from the 1.4.0
+  record, session up 0.92 s after got-ip (via DERP), then `netmap
+  differs: peer handshake kind — updated` — the collector reports
+  capver ≥ 152 — and one `warm start: record stored` at 64 s, the single
+  NVS write the upgrade predicts. Boots 2 and 3: `netmap confirms the
+  warm start`, no record write, session up 0.86 / 1.06 s after got-ip;
+  telemetry from `seq=0` 80 ms after the session; no malformed-`Cap` /
+  `CapMap` line, 0 E lines; heap free 154 556 / 154 368 B at 60 s
+  (1.4.0 the same day: 154 540 B), largest block 110 592 B. The
+  collector's direct path was dead in this window for 1.4.0 too (DERP
+  only). Rollback image read back before the flash
+  (`sensor-cali_ota0_pre141_*`).
 
 #### 1.4.3 — warm start: the record keeps the peer's handshake kind
 
