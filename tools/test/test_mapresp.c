@@ -577,7 +577,7 @@ int main(void)
 }
 
 /* ======================================================================
- * Capver 152 (round M18): Cap / CapMap → the WireGuard handshake kind.
+ * Capver 152 (round M27): Cap / CapMap → the WireGuard handshake kind.
  * Upstream: node_backend.go peerUsesHybridHandshakes = peer.Cap >= 152 &&
  * !peer.CapMap.Contains(disable-hybrid-handshakes); tl_nodecap.h has the
  * parse rules these pin down.
@@ -1070,7 +1070,7 @@ static void put_peer(sb_t *b, int i, int shape)
                       k ? "," : "", k == 7 ? "peerapi4" : "tcp", 22 + 1000 * k, svc[k]);
         sb_printf(b, "]");
     }
-    /* Capver 152 (round M18): v1.106 peers, a v1.104 phone, one peer
+    /* Capver 152 (round M27): v1.106 peers, a v1.104 phone, one peer
      * control marks disable-hybrid, an exit-node suggestion on the router. */
     static const int k_cap[6] = { 152, 152, 148, 152, 152, 151 };
     sb_printf(b, "},\"Created\":\"2025-11-%02dT08:%02d:00Z\",\"Cap\":%d,", 1 + i, 10 + i, k_cap[shape]);
@@ -1197,19 +1197,19 @@ static void build_fixtures(void)
     fix_add("delta/derpmap", tmp, b.n);
     b.n = 0; sb_printf(&b, "{\"DERPMap\":"); put_derpmap(&b, 0); sb_printf(&b, "}");
     fix_add("delta/derpmap-without-16", tmp, b.n);
-    /* Capver 152 (round M18): a self node whose CapMap / Capabilities
+    /* Capver 152 (round M27): a self node whose CapMap / Capabilities
      * carry the disable key and a log-upload token (skipped unread), peers'
      * Cap / CapMap in every shape the parser reads. */
-    fix_add_str("m18/self-capmap-skipped",
+    fix_add_str("m27/self-capmap-skipped",
         "{\"Node\":{\"ID\":5,\"Addresses\":[\"100.64.0.5/32\"],\"Cap\":152,"
         "\"Capabilities\":[\"https://tailscale.com/cap/ssh\",\"https://tailscale.com/cap/disable-hybrid-handshakes\"],"
         "\"CapMap\":{\"log-upload-auth\":[\"tok-0123456789abcdef\"],\"default-auto-update\":[true]}}}");
-    fix_add_str("m18/peer-capmap-shapes",
+    fix_add_str("m27/peer-capmap-shapes",
         "{\"PeersChanged\":[{\"ID\":11,\"Cap\":152,\"CapMap\":{\"a\":[{\"x\":[1,{\"y\":null}]}],"
         "\"https://tailscale.com/cap/disable-hybrid-handshakes\":[],\"b\":\"s\\\"}\"}},"
         "{\"ID\":12,\"Cap\":160,\"CapMap\":null},{\"ID\":13,\"Cap\":\"152\",\"CapMap\":[1]},"
         "{\"ID\":14,\"CapMap\":{},\"Cap\":99999}]}");
-    fix_add_str("m18/patch-cap-capmap",
+    fix_add_str("m27/patch-cap-capmap",
         "{\"PeersChangedPatch\":[{\"NodeID\":7004242,\"Cap\":152},"
         "{\"NodeID\":7004243,\"CapMap\":{\"https://tailscale.com/cap/disable-hybrid-handshakes\":null,\"x\":[1]}},"
         "{\"NodeID\":7004244,\"CapMap\":{}},{\"NodeID\":7004245,\"CapMap\":null,\"Online\":true},"

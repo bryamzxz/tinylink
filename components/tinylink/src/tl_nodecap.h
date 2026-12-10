@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Bryam (bryamzxz)
 //
-// Capver 152 (round M18): the node fields the WireGuard handshake kind is
+// Capver 152 (round M27): the node fields the WireGuard handshake kind is
 // chosen from (netmap.h, TL_HYBRID_MIN_CAPVER), read out of one
 // jsmn-tokenized peer Node or PeerChange object — `Cap`, the node's
 // tailcfg.CapabilityVersion, and whether its `CapMap` holds

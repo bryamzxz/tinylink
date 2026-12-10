@@ -10,7 +10,7 @@
 // streaming parser to produce the same tl_netmap_t (or the same failure)
 // for every input whose elements fit its buffer. Verbatim below this
 // header, except the DERP node's IPv4 / STUNPort (round 1.3.5) and the
-// capver-152 peer Cap / CapMap and PeerChange Cap / CapMap (round M18,
+// capver-152 peer Cap / CapMap and PeerChange Cap / CapMap (round M27,
 // through the same tl_nodecap.h helpers mapreq.c calls), marked where they
 // are parsed, kept and folded.
 //
@@ -39,7 +39,7 @@
 #include "jsmn_split.h"
 #include "tl_addr.h"   /* 1.3.5 */
 #include "tl_date.h"
-#include "tl_nodecap.h"   /* M18 */
+#include "tl_nodecap.h"   /* M27 */
 
 #ifdef ESP_PLATFORM
 static const char *TAG = "mapreq";
@@ -270,7 +270,7 @@ static esp_err_t parse_one_peer(const char *js, const jsmntok_t *toks,
             if (tok_copy(js, &toks[val_idx], buf, sizeof(buf)) > 0) {
                 peer->id = strtoull(buf, NULL, 10);
             }
-        } else if (tl_nodecap_peer(js, toks, next, peer) != TL_NODECAP_NONE) {   /* M18 */
+        } else if (tl_nodecap_peer(js, toks, next, peer) != TL_NODECAP_NONE) {   /* M27 */
         } else if (tok_eq(js, key, "Key") && tok_is_str(&toks[val_idx])) {
             int slen = toks[val_idx].end - toks[val_idx].start;
             /* parse_keyed_hex's own header documents this used to be the
@@ -543,7 +543,7 @@ static void parse_one_patch(const char *js, const jsmntok_t *toks,
             if (tok_copy(js, val, buf, sizeof(buf)) > 0) {
                 pc->id = strtoull(buf, NULL, 10);
             }
-        } else if (tl_nodecap_patch(js, toks, next, pc) != TL_NODECAP_NONE) {   /* M18 */
+        } else if (tl_nodecap_patch(js, toks, next, pc) != TL_NODECAP_NONE) {   /* M27 */
         } else if (tok_eq(js, key, "DERPRegion") && val->type == JSMN_PRIMITIVE) {
             char buf[12];
             if (tok_copy(js, val, buf, sizeof(buf)) > 0) pc->derp_region = atoi(buf);
@@ -592,7 +592,7 @@ static esp_err_t parse_patch_split(const char *js, size_t len,
          * overflow the cap and recycle the stream for nothing. */
         if (pc.id == 0 ||
             !(pc.has_key || pc.has_disco || pc.has_endpoints || pc.derp_region != 0 ||
-              tl_nodecap_patch_kept(&pc))) {   /* M18 */
+              tl_nodecap_patch_kept(&pc))) {   /* M27 */
             continue;
         }
         /* Same NodeID twice in one frame: fold into the first entry, later
@@ -609,7 +609,7 @@ static esp_err_t parse_patch_split(const char *js, size_t len,
                 memcpy(d->endpoints, pc.endpoints, sizeof(d->endpoints));
             }
             if (pc.derp_region != 0) d->derp_region = pc.derp_region;
-            tl_nodecap_patch_fold(d, &pc);   /* M18 */
+            tl_nodecap_patch_fold(d, &pc);   /* M27 */
             continue;
         }
         if (out->n_patches >= TL_MAX_PEER_PATCHES) {

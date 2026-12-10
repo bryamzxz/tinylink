@@ -14,7 +14,7 @@
 // crash guard and restart mark over every reset reason, the go / no-go
 // of a boot, the warm session's state machine (seed, first-frame reset,
 // wait / confirm / restart, bound and age, failed start) and boots in a
-// row over a fake NVS and RTC, the age in the log line; since round M18
+// row over a fake NVS and RTC, the age in the log line; since round M27
 // the peer's handshake kind (capver 152): kept from the netmap, seeded
 // back, a record from before it read as classical and never rewritten
 // for nothing, a kind change written at once and taken in place. Addresses
@@ -317,7 +317,7 @@ static void test_codec(void)
     for (size_t ns = 1; ns <= 2; ns++) {
         for (size_t na = 0; na <= 2; na++) {
             for (size_t ne = 1; ne <= 4; ne++) {
-                for (int disco = 0; disco <= 3; disco++) {   /* bit 1: hybrid (M18) */
+                for (int disco = 0; disco <= 3; disco++) {   /* bit 1: hybrid (M27) */
                     tl_cidr_t self[2];
                     mk_self(self, ns);
                     tl_peer_t p = mk_peer(0xfedcba9876543210ull, 0x50,
@@ -450,7 +450,7 @@ static void test_cold_equivalence(void)
         mk_peer(202, 0x20, 0x70, k_peer_addrs, 2, k_peer_eps, 4),
         mk_peer(303, 0x30, -1, a2, 1, e2, 2),
     };
-    /* Capver 152 (M18): a v1.104 peer, a v1.106 one, one control marks. */
+    /* Capver 152 (M27): a v1.104 peer, a v1.106 one, one control marks. */
     table[0].cap = 148;
     table[1].cap = 160;
     table[2].cap = 152;
@@ -1428,9 +1428,9 @@ static void test_boots(void)
     check("boots/hang-every-time-off", ok);
 }
 
-/* ---- The handshake kind (capver 152, round M18) ------------------------ */
+/* ---- The handshake kind (capver 152, round M27) ------------------------ */
 
-/* A record as the pre-M18 encoder wrote it (base 7a0d937's tl_warm.h,
+/* A record as the pre-M27 encoder wrote it (base 7a0d937's tl_warm.h,
  * frozen): one self address, no peer address, one endpoint, DiscoKey,
  * written 1700000000. */
 static const uint8_t k_pre_m18_blob[108] = {
@@ -1517,7 +1517,7 @@ static void test_kind(void)
         for (size_t k = 0; k < n && k < 108; k++) {
             if (b[k] != k_pre_m18_blob[k]) { diff_at = (int)k; n_diff++; }
         }
-        /* Only flags bit 1 — which the pre-M18 decoder refuses (`& ~1u`):
+        /* Only flags bit 1 — which the pre-M27 decoder refuses (`& ~1u`):
          * a rollback boots cold once instead of sending a classical INIT. */
         check("kind/hybrid-record-only-flag-bit-1", n == 108 && n_diff == 1 && diff_at == 24 &&
                                                     b[24] == 0x03 && (b[24] & ~1u) != 0 &&
@@ -1543,7 +1543,7 @@ static void test_kind(void)
                       "peer addresses, self addresses") == 0);
 
     /* Written only on change: the first boot after the upgrade, NVS
-     * holding a pre-M18 record. */
+     * holding a pre-M27 record. */
     {
         fake_io_t x;
         memset(&x, 0, sizeof(x));
@@ -1606,7 +1606,7 @@ static void test_kind(void)
               why == (TL_WARM_D_KIND | TL_WARM_D_EP) && !g.sm.restart);
     }
 
-    /* Boots in a row across the upgrade: boot 1 warm from the pre-M18
+    /* Boots in a row across the upgrade: boot 1 warm from the pre-M27
      * record (classical INIT, as the peer still expects of a node it saw at
      * capver 148), the netmap says hybrid → in place, stored once; boot 2
      * warm hybrid from the start, confirmed, nothing written. */

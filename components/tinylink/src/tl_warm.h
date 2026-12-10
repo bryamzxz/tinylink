@@ -12,7 +12,7 @@
 // netmap is small and changes rarely: our tailnet address(es) and the
 // one peer the session runs against (select_target_peer) — its NodeID,
 // NodeKey, DiscoKey, endpoints and tailnet addresses, and since capver 152
-// (round M18) the kind of handshake it takes. Our keys are in NVS already
+// (round M27) the kind of handshake it takes. Our keys are in NVS already
 // (keys.c).
 //
 // The record, NVS `tl_state` / "warm_rec", binary, 108..141 B:
@@ -26,7 +26,7 @@
 //   5   our NodeKey's first 8 bytes, 13 the control key's: a record
 //       written under other keys or for another control plane is ignored
 //   21  n_self (1..2), n_addr (0..2), n_ep (1..4), flags (bit 0: DiscoKey;
-//       bit 1, round M18: the peer takes hybrid handshakes)
+//       bit 1, round M27: the peer takes hybrid handshakes)
 //   25  the peer's NodeID, LE64
 //   33  its NodeKey, 65 its DiscoKey (zero without one)
 //   97  n_self × (IPv4, prefix), n_addr × (IPv4, prefix),
@@ -95,7 +95,7 @@ extern "C" {
 #define TL_WARM_REC_V1    1
 #define TL_WARM_TAG_LEN   8
 #define TL_WARM_F_DISCO   0x01u        /* flags: the peer has a DiscoKey */
-#define TL_WARM_F_HYBRID  0x02u        /* flags: the peer takes hybrid handshakes (M18) */
+#define TL_WARM_F_HYBRID  0x02u        /* flags: the peer takes hybrid handshakes (M27) */
 #define TL_WARM_HDR       97
 #define TL_WARM_CIDR_LEN  5
 #define TL_WARM_EP_LEN    6
@@ -124,7 +124,7 @@ typedef struct {
     uint8_t        has_disco;
     uint8_t        n_addr;
     uint8_t        n_ep;
-    uint8_t        hybrid;                         /* tl_peer_hybrid_capable (M18) */
+    uint8_t        hybrid;                         /* tl_peer_hybrid_capable (M27) */
     tl_warm_cidr_t addr[TL_MAX_PEER_ADDRESSES];
     tl_warm_ep_t   ep[TL_MAX_PEER_ENDPOINTS];
 } tl_warm_peer_t;
@@ -345,7 +345,7 @@ static inline bool tl_warm_get_cidr(const uint8_t *b, tl_warm_cidr_t *c)
  * unknown flag, a DiscoKey only with its flag, no address tl_ipv4_usable
  * refuses (0/8, 127/8, 224/3), no port 0. A blob of another version, or
  * one NVS truncated or corrupted, reads as no record. A record written
- * before round M18 (flags bit 1 never set) reads as classical. */
+ * before round M27 (flags bit 1 never set) reads as classical. */
 static inline bool tl_warm_decode(const uint8_t *b, size_t n, tl_warm_rec_t *out)
 {
     if (b == NULL || n < TL_WARM_BLOB_MIN || n > TL_WARM_BLOB_MAX || b[0] != TL_WARM_REC_V1) {
@@ -404,7 +404,7 @@ static inline bool tl_warm_decode(const uint8_t *b, size_t n, tl_warm_rec_t *out
 #define TL_WARM_D_SELF0  0x20u   /* the address the tunnel is attached with */
 #define TL_WARM_D_SELF   0x40u   /* our address list */
 #define TL_WARM_D_IDENT  0x80u   /* our NodeKey / the control key */
-/* The handshake kind the peer takes (M18). 0x400: 0x100 and 0x200 are the
+/* The handshake kind the peer takes (M27). 0x400: 0x100 and 0x200 are the
  * TL_WARM_WHY_* bits that share tl_warm_sm_netmap's `why`. */
 #define TL_WARM_D_KIND   0x400u
 

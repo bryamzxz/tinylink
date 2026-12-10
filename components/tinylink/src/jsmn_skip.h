@@ -60,7 +60,7 @@ static int jsmn_skip_d(const jsmntok_t *toks, int i, int depth)
 
 /* always_inline: with the capver-152 CapMap scan (tl_nodecap.h) calling
  * it too, -O2 outlined this wrapper — a 32-B frame on every skip, the
- * deepest parse path included (round M18, measured with -fstack-usage). */
+ * deepest parse path included (round M27, measured with -fstack-usage). */
 static inline __attribute__((always_inline)) int jsmn_skip(const jsmntok_t *toks, int i)
 {
     return jsmn_skip_d(toks, i, 0);
