@@ -9,8 +9,9 @@
 // compiles it under ref_* names through mapresp_ref.c and requires the
 // streaming parser to produce the same tl_netmap_t (or the same failure)
 // for every input whose elements fit its buffer. Verbatim below this
-// header, except the DERP node's IPv4 / STUNPort (round 1.3.5), marked
-// where they are parsed.
+// header, except the DERP node's IPv4 / STUNPort (round 1.3.5) and the
+// capver-152 peer Cap / CapMap (round M18, through the same tl_nodecap.h
+// helpers mapreq.c calls), marked where they are parsed.
 //
 
 #include "mapreq.h"
@@ -37,6 +38,7 @@
 #include "jsmn_split.h"
 #include "tl_addr.h"   /* 1.3.5 */
 #include "tl_date.h"
+#include "tl_nodecap.h"   /* M18 */
 
 #ifdef ESP_PLATFORM
 static const char *TAG = "mapreq";
@@ -267,6 +269,7 @@ static esp_err_t parse_one_peer(const char *js, const jsmntok_t *toks,
             if (tok_copy(js, &toks[val_idx], buf, sizeof(buf)) > 0) {
                 peer->id = strtoull(buf, NULL, 10);
             }
+        } else if (tl_nodecap_peer(js, toks, next, peer) != TL_NODECAP_NONE) {   /* M18 */
         } else if (tok_eq(js, key, "Key") && tok_is_str(&toks[val_idx])) {
             int slen = toks[val_idx].end - toks[val_idx].start;
             /* parse_keyed_hex's own header documents this used to be the

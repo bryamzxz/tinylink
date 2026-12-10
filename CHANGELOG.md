@@ -7,6 +7,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### The 1.4.x work line — toward 1.6.0: the post-quantum handshake of Tailscale v1.106
+
+On 2026-12-02 the NSA advised owners, operators and vendors of US
+National Security Systems to "immediately accelerate the transition to
+post-quantum cryptography": frontier AI companies (Tailscale's reading
+of the release: "frontier AI labs") had disclosed to the US government
+"recent discoveries that impact the security of some cryptographic
+systems currently in use" — which ones was not said — on top of the standing
+concern that "adversaries are already collecting encrypted information
+to decrypt once the capabilities become available". Its actions:
+inventory the public-key dependencies, firmware validation included;
+put quantum-resistant firmware signatures and hardware roots of trust
+first; require CNSA 2.0; keep processing power and memory in reserve
+for algorithm changes ("cryptographic agility").
+
+The same day Tailscale shipped **v1.106** (capability version 152):
+WireGuard handshakes between two v1.106 nodes add an ephemeral
+ML-KEM-768 key agreement to the X25519 one, a Noise IKhfs hybrid, so a
+recorded session stays closed unless both are broken. Which handshake a
+pair uses comes from the netmap (the peer's capver ≥ 152 and no
+`disable-hybrid-handshakes` node capability), a responder drops the
+kind it does not expect, and control's Noise IK and TLS are unchanged.
+
+tinylink 1.4.0 advertises capver 148 and keeps the classical handshake
+with every peer: nothing broke, and the sensor's tunnel is what a
+"harvest now, decrypt later" recording would open first. This line
+brings the device to capver 152, one step per version (1.4.1, 1.4.2,
+…), each measured; the release after it is **1.6.0**. Every version
+below says what ran on the host, in QEMU and on the sensor.
+
+<!-- 1.4.x entries: newest first -->
+
+#### 1.4.1 — netmap: each peer's capver and its disable-hybrid capability
+
+- `tl_peer_t` gains `cap` (the peer's `Cap`, its CapabilityVersion,
+  saturating at 65 535) and `no_hybrid` (its `CapMap` holds
+  `https://tailscale.com/cap/disable-hybrid-handshakes`), both in
+  existing padding: the struct does not grow. `tl_peer_wants_hybrid()`
+  is upstream's rule (`peerUsesHybridHandshakes`,
+  `ipn/ipnlocal/node_backend.go`, v1.106.4) with one more input, the
+  capver *we* advertise — the peer applies the rule to us with it, so a
+  build that advertises less than 152 stays classical.
+- Only the peer's `CapMap` is read, as upstream does. The self node's
+  stays skipped unread (it carries the capver-151 log-upload token). A
+  check of our own map would be wrong: the peer decides from our node as
+  it sees it, and headscale delivers a `nodeAttr` to the self `CapMap`
+  only (`hscontrol/policy/v2/tailnet_state_caps.go`).
+- The `CapMap` is never copied: `tl_nodecap.h` compares the top-level
+  keys of the map inside the one Node element the streaming parser
+  already holds and skips every value with the depth-bounded
+  `jsmn_skip`. Semantics are `encoding/json`'s member by member (a
+  repeated `CapMap` merges, `null` resets, the last valid `Cap` wins).
+  A malformed `Cap` / `CapMap` is left out and logged at WARN: no
+  disable flag, so hybrid when the `Cap` allows — the flag is a
+  temporary panic switch, and a parse error must not downgrade the
+  handshake silently.
+- Nothing uses the two fields yet; the firmware still advertises 148.
+- Host: 2 733 → **2 790 OK** (`test_mapresp` with v1.106 / v1.104 peers
+  and a disabled one in the real-shaped fixtures; the whole-body oracle
+  calls the same helpers at marked places), ASan + UBSan clean.
+  Hardware: not flashed on its own — see 1.4.4.
+
 ## [1.4.0] - 2026-10-30
 
 Tagged `v1.4.0`, the last release of this work line; what is left is in

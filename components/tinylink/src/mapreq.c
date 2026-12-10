@@ -27,6 +27,7 @@
 #include "jsmn_skip.h"
 #include "tl_addr.h"
 #include "tl_date.h"
+#include "tl_nodecap.h"
 
 #ifdef ESP_PLATFORM
 static const char *TAG = "mapreq";
@@ -252,6 +253,7 @@ static esp_err_t parse_one_peer(const char *js, const jsmntok_t *toks,
     int n = toks[obj_idx].size;
     int next = obj_idx + 1;
     memset(peer, 0, sizeof(*peer));
+    int r;
     for (int k = 0; k < n; k++) {
         const jsmntok_t *key = &toks[next];
         int val_idx = next + 1;
@@ -259,6 +261,17 @@ static esp_err_t parse_one_peer(const char *js, const jsmntok_t *toks,
             char buf[24];
             if (tok_copy(js, &toks[val_idx], buf, sizeof(buf)) > 0) {
                 peer->id = strtoull(buf, NULL, 10);
+            }
+        } else if ((r = tl_nodecap_peer(js, toks, next, peer)) != TL_NODECAP_NONE) {
+            /* Capver 152: Cap / CapMap pick the handshake kind
+             * (tl_nodecap.h has the semantics and the malformed case:
+             * left out — Cap 0, no disable flag). */
+            if (r == TL_NODECAP_BAD) {
+#ifdef ESP_PLATFORM
+                ESP_LOGW(TAG, "peer node: malformed %.*s — left out (handshake kind may "
+                              "not match the peer's until control resends it)",
+                         key->end - key->start, js + key->start);
+#endif
             }
         } else if (tok_eq(js, key, "Key") && tok_is_str(&toks[val_idx])) {
             int slen = toks[val_idx].end - toks[val_idx].start;

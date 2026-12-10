@@ -142,7 +142,7 @@ test_x25519: test_x25519.c $(CRYPTO)/curve25519_fiat32.c $(CRYPTO)/curve25519.c 
 # oracle for chunking / truncation / mutation tests.
 test_mapresp: test_mapresp.c $(TL_SRC)/mapreq.c $(TL_SRC)/mapreq.h $(TL_SRC)/netmap.h \
               $(TL_SRC)/jsmn.h $(TL_SRC)/jsmn_split.h $(TL_SRC)/jsmn_skip.h $(TL_SRC)/ctrl_buf.h \
-              $(TL_SRC)/tl_addr.h \
+              $(TL_SRC)/tl_addr.h $(TL_SRC)/tl_nodecap.h \
               ref/mapresp_ref.c ref/mapresp_133.c
 	$(CC) $(CFLAGS) -I$(TL_SRC) -o $@ test_mapresp.c $(TL_SRC)/mapreq.c ref/mapresp_ref.c
 
