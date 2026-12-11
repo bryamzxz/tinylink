@@ -28,7 +28,8 @@ honest. None of it is official Tailscale documentation — see the published
    ts2021: Noise IK + HTTP Upgrade, :80      ← M1 (TLS :443 fallback)
    ────────────────────────────────────────
    DISCO: NaCl-box on WG UDP socket          ← M3
-   WireGuard data plane (droscy/esp_wireguard)← M2
+   WireGuard data plane (in-tree initiator;   ← M2
+     IKpsk2, or IKhfs + ML-KEM-768 since 1.4.x)
    UDP / IPv4
    WiFi STA
 ```
@@ -44,6 +45,8 @@ honest. None of it is official Tailscale documentation — see the published
 | TLS 1.2/1.3         | ts2021, DERP        | mbedTLS             | already linked                     |
 | Salsa20 / XSalsa20  | NaCl-box (DISCO)    | vendored            | tiny dep                           |
 | Poly1305            | NaCl-box auth tag   | mbedTLS             | already linked                     |
+| ML-KEM-768          | WG hybrid handshake | in-tree (FIPS 203)  | mbedTLS 3.6 has none; keygen + decaps only |
+| SHA-3 / SHAKE       | ML-KEM-768          | in-tree (FIPS 202)  | no accelerator on the ESP32; mbedTLS's is compiled out |
 
 > X25519 is fiat-crypto's formally verified 32-bit Curve25519
 > (`crypto/curve25519_fiat32.c`, round 1.3.3) with a carry-free field
@@ -230,6 +233,89 @@ nodekey:<hex>` load-balancer hint (`tailcfg.LBHeader`). Persistent HTTP
 with the stored authkey (tinylink-specific: the headless equivalent of
 upstream's `NeedsLogin`), and one hour of *total* control silence is a
 wedge → `esp_restart()` (see `SECURITY-MODEL.md`).
+
+## WireGuard handshake: classical and hybrid post-quantum (1.4.x)
+
+tinylink only initiates. Two handshakes exist since Tailscale v1.106
+(capver 152, 2026-12-02), and which one a pair of nodes uses is decided
+from the netmap, never on the wire:
+
+| | Classical | Hybrid |
+|---|---|---|
+| Noise protocol name | `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` | `Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s` |
+| INIT (type 1) | 148 B | 1 348 B |
+| Response (type 2) | 92 B | 1 196 B |
+| Forward secrecy against | a classical attacker | a classical or a quantum attacker ("harvest now, decrypt later") |
+| `tailscale status` on the peer | — | `hybrid-pq`, protocol `wg-v1-ts-pqh-v1` |
+
+**Selection.** A node handshakes hybrid with a peer iff the peer's
+`Cap` (its CapabilityVersion, in the netmap) is ≥ 152 and the peer's
+`CapMap` lacks `https://tailscale.com/cap/disable-hybrid-handshakes`
+(upstream `peerUsesHybridHandshakes`, `ipn/ipnlocal/node_backend.go`).
+Only the peer's `CapMap` is read, as upstream does — not our own: the
+peer decides from our node as *it* sees it, and headscale delivers a
+`nodeAttr` to the node's own map only. The peer applies the rule to
+us with the capver *we* advertise, so the capver and the handshake move
+together: `TINYLINK_CAPVER` ≥ 152 promises the hybrid handshake, and a
+build that advertises less speaks the classical one to everybody. A
+responder drops an INIT of the kind it does not expect, silently; there
+is no fallback. A change of a peer's kind applies from the next
+handshake (a live session keeps its keys until its rekey); an INIT in
+flight is replaced at once. With headscale the rule needs 0.29.8 or
+later: older servers send the viewer's capver as every peer's `Cap`.
+
+**Wire format** (the classical layout with one field inserted; all
+integers little-endian):
+
+```
+INIT      type=1 | reserved[3] | sender | ephemeral(32)
+          | [ AEAD(ek, 1184+16) ]            ← hybrid only
+          | AEAD(static, 32+16) | AEAD(timestamp, 12+16) | mac1 | mac2
+Response  type=2 | reserved[3] | sender | receiver | ephemeral(32)
+          | [ AEAD(ct, 1088+16) ]            ← hybrid only
+          | AEAD(empty, 0+16) | mac1 | mac2
+```
+
+**Noise transcript, initiator side** (`wg_handshake.c`; `→` what
+changes for the hybrid kind, after wireguard-go `9d8961514`):
+
+1. `C, H` from the protocol name → the hybrid name; `H ← H(H ‖ S_r)`.
+2. → `(ek, dk) ← ML-KEM-768.KeyGen()`, a fresh pair per INIT.
+3. `C ← KDF1(C, E_i)`, `H ← H(H ‖ E_i)`; `(C, k) ← KDF2(C, DH(e_i, S_r))`.
+4. → `AEAD(k, nonce 0, ek, H)`, `H ← H(H ‖ it)`; the static then goes
+   under the same `k` at **nonce 1** (nonce 0 in the classical kind).
+5. `(C, k) ← KDF2(C, DH(s_i, S_r))`; the timestamp under `k`, nonce 0.
+6. Response: `C ← KDF1(C, E_r)`, `H ← H(H ‖ E_r)`; classical:
+   `C ← KDF1(C, DH(e_i, E_r))`. → hybrid: `(C, k) ← KDF2(C, DH(e_i, E_r))`,
+   `ct ← AEAD-open(k, 0, ·, H)`, `H ← H(H ‖ sealed ct)`,
+   `C ← KDF1(C, ML-KEM-768.Decaps(dk, ct))`.
+7. `C ← KDF1(C, DH(s_i, E_r))`; `(C, τ, k) ← KDF3(C, PSK)`,
+   `H ← H(H ‖ τ)`; the empty AEAD under `k`; transport keys
+   `KDF2(C, ε)` — as before.
+
+The session keys depend on both `DH(e_i, E_r)` and the ML-KEM secret:
+recovering them from a recording needs X25519 *and* ML-KEM-768 broken.
+Authentication (the static keys) and identity hiding (the sealed
+static) remain X25519 — see `SECURITY-MODEL.md`.
+
+**Retry flag.** Bit 31 of the little-endian type word (the top bit of
+`reserved[2]`), on hybrid messages only (wireguard-go `370747cf8`): set
+on an INIT sent because the previous one of the same handshake went
+unanswered (not on the first of a handshake, of a new burst after a
+give-up, or towards a new peer key), echoed by the responder in its
+answer. It is under mac1 and outside the handshake hash — a routing
+hint. tailscaled sends flagged messages over DERP as well as direct
+(`ee54083f3`: a path whose MTU carries everything else may not carry
+1 348 bytes); tinylink does the same with its flagged INITs, and
+accepts the flag on a hybrid response. This is also the recovery for a
+direct path too narrow for the response: the device does not reassemble
+IP fragments, so a fragmented 1 196-byte answer is lost, the flagged
+retry follows one REKEY_TIMEOUT later and its answer comes through DERP
+too (a rekey keeps the old keys meanwhile).
+
+**ML-KEM-768** (FIPS 203) and the SHA-3 / SHAKE under it (FIPS 202)
+are in-tree (`crypto/mlkem768.c`, `crypto/keccak.c`): key generation
+and decapsulation only — an initiator never encapsulates.
 
 ## DISCO (M3)
 

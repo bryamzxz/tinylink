@@ -39,6 +39,48 @@ below says what ran on the host, in QEMU and on the sensor.
 
 <!-- 1.4.x entries: newest first -->
 
+#### 1.4.17 — WireGuard: the hybrid handshake wired into the data plane
+
+- **Selection per peer, upstream's rule** (`peerUsesHybridHandshakes`):
+  `wg_dataplane.c` asks `tl_peer_wants_hybrid(peer, TINYLINK_CAPVER)` at
+  start and on every netmap update, and `wg_netif.c` builds the INIT of
+  that kind and accepts only the response of that kind (92 or 1 196 B;
+  `wg_demux.c` classifies both sizes of each type). At
+  `TINYLINK_CAPVER = 148` the answer is "classical" for every peer, so
+  this version still sends what 1.4.0 sends; the capver step is the next
+  commit, with its hardware A/B.
+- **A change of kind** (`wg_netif_set_peer_hybrid`) applies from the
+  next INIT, as upstream's `SetHybridHandshake`; a live session keeps its
+  keys until its rekey. One shortcut: an INIT in flight — the warm
+  start's, sent from the NVS record before the netmap arrived — is of the
+  kind the peer now drops and is replaced at once instead of 5 s later,
+  paced like every other re-send (500 ms) so a control plane that flips
+  the kind per frame cannot buy handshakes. When the same update also
+  carries a new NodeKey, only the INIT towards the new key is built.
+- **Retry flag as wireguard-go sets it** (`wg_init_is_retry`, pure,
+  tested): on an INIT sent because an attempt of the same handshake was
+  already counted — not on the first of a handshake, of a new burst after
+  its give-up, or towards a new peer key. A flagged hybrid INIT travels
+  over DERP as well as direct, like tailscaled's (`ee54083f3`); that is
+  also the recovery when a direct path fragments the 1 196-byte response
+  (the device does not reassemble IP fragments).
+- The log says which kind came up: `session up … [hybrid-pq]`,
+  `session rekeyed … [hybrid-pq]`, and `peer handshake kind: …` on a
+  change.
+- **Measured** (ESP-IDF v5.5.6, sensor configuration): image 769 616 B
+  (+1 120 over 1.4.16); `.dram0.bss` 51 744 B (+1 224: the INIT in
+  flight is kept for re-sends and is now 1 348 B; +7 160 over 1.4.15 for
+  the whole hybrid handshake — ML-KEM decapsulation key, ciphertext,
+  workspace, INIT); IRAM unchanged; **no heap, and the static worst-case
+  stack of every task is what it was** (`tools/stack_worst.py`:
+  tinylink_lp 5 232, tinylink_derp 5 248, wg_rx 5 728, wg_tx 3 440 B).
+- Independent review of the integration (locks, buffers, transcript,
+  scrubbing of secrets): no high or medium finding; its low ones are in
+  this commit (retry-flag rule, paced kind change, `hs_lock` contract,
+  a wrong sentence in `PROTOCOL.md`).
+- Host suite: +17 cases (`test_wg_demux` both hybrid sizes and their
+  neighbours, `test_wg_path` retry rule); CI floor 3 037.
+
 #### 1.4.16 — WireGuard: the hybrid post-quantum handshake, initiator side
 
 - `wg_handshake.c` builds and answers both kinds through one builder

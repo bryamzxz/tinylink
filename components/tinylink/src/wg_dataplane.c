@@ -38,6 +38,7 @@ static uint8_t  s_peer_node_pub[32];
 static uint8_t  s_peer_disco_pub[32];
 static bool     s_peer_has_disco;
 static uint32_t s_peer_tailnet_v4_be;   /* its first /32: the TSMP advert's destination */
+static bool     s_peer_hybrid;          /* the handshake kind the session initiates */
 static uint32_t s_self_v4_be;           /* tunnel-side IPv4 the netif was attached with */
 
 /* Parse "1.2.3.4/32" → host out + numeric prefix length. Tailscale
@@ -336,6 +337,10 @@ esp_err_t wg_dataplane_start(const tinylink_keys_t *keys,
     peer_cfg.peer_tailnet_v4_be  = first_host_v4(peer->addresses,
                                                  peer->n_addresses);
     s_peer_tailnet_v4_be = peer_cfg.peer_tailnet_v4_be;
+    /* Capver 152: the handshake kind, from the netmap (or the warm-start
+     * record standing in for it) and the capver this build advertises —
+     * the one the peer applies the same rule to us with (netmap.h). */
+    peer_cfg.hybrid = tl_peer_wants_hybrid(peer, TINYLINK_CAPVER);
     err = wg_netif_start(&peer_cfg);
     if (err != ESP_OK) {
         /* Back to wg_netif_init's state, not a teardown (round 1.3.9):
@@ -363,11 +368,15 @@ esp_err_t wg_dataplane_start(const tinylink_keys_t *keys,
     memcpy(s_peer_node_pub, peer->node_pub, sizeof(s_peer_node_pub));
     memcpy(s_peer_disco_pub, peer->disco_pub, sizeof(s_peer_disco_pub));
     s_peer_has_disco = peer->has_disco_pub;
+    s_peer_hybrid = peer_cfg.hybrid;
     const char *peer_ts_ip = (peer->n_addresses > 0) ? peer->addresses[0].str
                                                      : "(no-ts-ip)";
-    ESP_LOGI(TAG, "WG bringup (tinylink_wg): self=%s/%d peer=%s @ %s:%u",
+    ESP_LOGI(TAG, "WG bringup (tinylink_wg): self=%s/%d peer=%s @ %s:%u, %s handshake "
+                  "(peer capver %u%s)",
              self_ip_str, self_prefix, peer_ts_ip,
-             s_endpoint_host, (unsigned)s_endpoint_port);
+             s_endpoint_host, (unsigned)s_endpoint_port,
+             s_peer_hybrid ? "hybrid" : "classical", (unsigned)peer->cap,
+             peer->no_hybrid ? ", hybrid disabled by control" : "");
     return ESP_OK;
 }
 
@@ -506,6 +515,29 @@ esp_err_t wg_dataplane_update_peers(const tinylink_keys_t *keys,
             s_peer_tailnet_v4_be = ts_v4;
         } else {
             err = aerr;
+        }
+    }
+
+    /* Same peer, another handshake kind (capver 152): it upgraded to or
+     * from a hybrid-capable tailscaled, control flipped the disable
+     * switch, or the warm start's record had the other kind. Before the
+     * keys: a new NodeKey's cold INIT must already be of the new kind. */
+    const bool hybrid = tl_peer_wants_hybrid(peer, TINYLINK_CAPVER);
+    if (hybrid != s_peer_hybrid) {
+        ESP_LOGI(TAG, "peer handshake kind changed: %s → %s (peer capver %u%s)",
+                 s_peer_hybrid ? "hybrid" : "classical",
+                 hybrid ? "hybrid" : "classical", (unsigned)peer->cap,
+                 peer->no_hybrid ? ", hybrid disabled by control" : "");
+        /* With a new NodeKey in the same update the INIT that matters is
+         * the cold one wg_netif_update_peer_keys builds below: do not
+         * build one to the old key first. */
+        const bool key_follows =
+            memcmp(peer->node_pub, s_peer_node_pub, sizeof(s_peer_node_pub)) != 0;
+        esp_err_t herr = wg_netif_set_peer_hybrid(hybrid, !key_follows);
+        if (herr == ESP_OK) {
+            s_peer_hybrid = hybrid;
+        } else {
+            err = herr;
         }
     }
 

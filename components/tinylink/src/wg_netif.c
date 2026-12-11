@@ -398,8 +398,9 @@ static struct {
     int64_t                 last_tx_us;
 
     TaskHandle_t            rx_task;
-    /* Guards g.transport, g.peer / g.peer_addr, the DISCO shared key and
-     * the RX-stale clock. Held only for copies and bookkeeping, never
+    /* Guards g.transport, g.peer / g.peer_addr (g.peer.hybrid apart: the
+     * handshake's, under hs_lock), the DISCO shared key and the RX-stale
+     * clock. Held only for copies and bookkeeping, never
      * across an AEAD (round 1.3.3, C2: the packet crypto runs on ticket
      * key copies between two short sections, see wg_transport.h), a
      * socket call, rx_cb or a DERP/TLS call. */
@@ -408,10 +409,17 @@ static struct {
      * rekey flags, attempt counters, the pending INIT): rx_task's timer
      * blocks, the DISCO-pong INIT re-send, the DERP task's
      * wg_netif_handshake_kick and DERP-relayed response path
-     * (wg_netif_inject_packet), and wg_netif_update_peer_keys (long-poll
-     * task) all mutate it. Never taken while g.lock is held (order
-     * hs_lock → g.lock), never held across rx_cb or a DERP/TLS call.
-     * (M16, 2026-09; 1.3.2) */
+     * (wg_netif_inject_packet), and wg_netif_update_peer_keys /
+     * wg_netif_set_peer_hybrid (long-poll task) all mutate it. Also
+     * guards g.peer.hybrid, the kind of the next INIT: written by
+     * wg_netif_set_peer_hybrid, read by build_and_send_init
+     * (wg_netif_start sets it with the rest of g.peer before the state
+     * leaves IDLE, i.e. before any INIT can be built). Never taken while
+     * g.lock is held (order hs_lock → g.lock), never held across rx_cb
+     * or a DERP/TLS call. An INIT build under it takes ~45 ms of
+     * X25519 and, for the hybrid kind, 4 ms of ML-KEM key generation; a
+     * hybrid response 4.5 ms of decapsulation more — app TX and
+     * transport RX never take it. (M16, 2026-09; 1.3.2; 1.4.17) */
     SemaphoreHandle_t       hs_lock;
     /* /stats counters (since boot). */
     uint32_t                stat_rekeys;
@@ -489,12 +497,18 @@ static struct {
     /* The INIT of the attempt in flight (B7, see WG_INIT_RESEND_MIN_MS):
      * public wire bytes, re-sent verbatim on path events. Valid from a
      * successful build until its response is accepted or the next INIT
-     * replaces it. All five fields under hs_lock. */
-    struct wg_msg_initiation init_msg;
+     * replaces it. All seven fields under hs_lock. */
+    /* Either kind (1.4.x): 148 B classical, 1 348 B hybrid — init_len
+     * says which. Word-aligned, so the hybrid INIT's ML-KEM key (offset
+     * 40) is sealed in place on the AEAD's aligned path. */
+    uint8_t                  init_msg[WG_MSG_INIT_HYBRID_LEN] __attribute__((aligned(4)));
+    uint16_t                 init_len;
     bool                     init_valid;
     int64_t                  init_direct_us;   /* last direct send of init_msg */
     struct sockaddr_in       init_direct_dst;  /* ...and where it went */
     int64_t                  init_relay_us;    /* last DERP copy queued, 0 = none */
+    bool                     init_hybrid_retry; /* init_msg is a hybrid retry: its
+                                                 * re-sends go via DERP as well */
 
     /* Data-plane path (round 1.3.6, wg_path.h): direct only, direct +
      * DERP, or DERP only, and the endpoint choice between pongs. Replaces
@@ -859,7 +873,7 @@ static bool handshake_pending(void)
 static void init_send_direct(int64_t now)
 {
     const struct sockaddr_in dst = peer_addr_snapshot();
-    (void)send_to_peer((const uint8_t *)&g.init_msg, sizeof(g.init_msg), &dst);
+    (void)send_to_peer(g.init_msg, g.init_len, &dst);
     g.init_direct_us  = now;
     g.init_direct_dst = dst;
 }
@@ -880,8 +894,8 @@ static bool init_queue_relay(int64_t now, bool wait)
     uint8_t slot;
     if (xQueueReceive(g.tx_free_q, &slot, 0) != pdTRUE) return false;
     wg_tx_item_t *it = &g.tx_slots[slot];
-    memcpy(it->buf, &g.init_msg, sizeof(g.init_msg));
-    it->len        = sizeof(g.init_msg);
+    memcpy(it->buf, g.init_msg, g.init_len);
+    it->len        = g.init_len;
     it->relay_only = true;
     it->relay_wait = wait;
     it->data       = false;
@@ -940,12 +954,20 @@ static int build_and_send_init(bool relay_wait)
 {
     const int64_t now = now_us();
     g.last_handshake_us = now;
+    /* A retry, in wireguard-go's sense (wg_init_is_retry): an attempt
+     * of this handshake was already counted. Every caller counts its
+     * attempt after this returns. */
+    const bool retry = wg_init_is_retry(g.state == WG_NETIF_UP,
+                                        g.rekey_attempt, g.handshake_attempt);
     if (g.init_valid) {
         /* Unanswered: its answer may still arrive — recognised then. */
         g.replaced_index = g.local_index;
         g.replaced_us    = now;
     }
     g.init_valid = false;
+    /* The kind the netmap says this peer speaks, read once per attempt:
+     * a change (wg_netif_set_peer_hybrid) applies from the next INIT. */
+    const bool hybrid = g.peer.hybrid;
     if (wg_handshake_init(&g.handshake,
                           g.local.static_priv,
                           g.local.static_pub,
@@ -957,11 +979,22 @@ static int build_and_send_init(bool relay_wait)
 
     g.local_index = fresh_local_index();
 
-    if (wg_handshake_create_initiation(&g.handshake, g.local_index,
-                                       &g.init_msg) != 0) {
+    _Static_assert(sizeof(g.init_msg) >= sizeof(struct wg_msg_initiation_hybrid) &&
+                   sizeof(((wg_tx_item_t *)0)->buf) >= sizeof(g.init_msg),
+                   "an INIT of either kind fits its buffer and a TX slot");
+    const int brc = hybrid
+        ? wg_handshake_create_initiation_hybrid(
+              &g.handshake, g.local_index, retry,
+              (struct wg_msg_initiation_hybrid *)g.init_msg)
+        : wg_handshake_create_initiation(
+              &g.handshake, g.local_index,
+              (struct wg_msg_initiation *)g.init_msg);
+    if (brc != 0) {
         ESP_LOGE(TAG, "create_initiation failed");
         return -1;
     }
+    g.init_len      = hybrid ? WG_MSG_INIT_HYBRID_LEN : WG_MSG_INIT_LEN;
+    g.init_hybrid_retry = hybrid && retry;
     g.init_valid    = true;
     g.init_relay_us = 0;
     if (init_derp_only(now)) {
@@ -973,7 +1006,13 @@ static int build_and_send_init(bool relay_wait)
         return 1;
     }
     init_send_direct(now);
-    if (path_init_wants_relay(now)) {
+    /* A retried hybrid INIT always gets its DERP copy, confirmed direct
+     * path or not: 1 348 B may not fit a path that carries everything
+     * else (magicsock SendTo, ee54083f3: "mirror retried hybrid
+     * handshakes over DERP ... to mitigate against UDP datapaths whose
+     * PMTU cannot deliver the larger hybrid handshake packets"). The
+     * flag it carries makes the peer answer on both paths too. */
+    if (g.init_hybrid_retry || path_init_wants_relay(now)) {
         (void)init_queue_relay(now, relay_wait);
     }
     return 0;
@@ -995,6 +1034,8 @@ static void init_resend(bool direct, bool relay, bool force_relay,
         direct = false;
         relay  = true;
     }
+    /* A retried hybrid INIT travels on both paths (build_and_send_init). */
+    if (g.init_hybrid_retry) relay = true;
     bool sent_direct = false, sent_relay = false;
     if (direct) {
         const struct sockaddr_in dst = peer_addr_snapshot();
@@ -1002,8 +1043,7 @@ static void init_resend(bool direct, bool relay, bool force_relay,
             dst.sin_addr.s_addr != g.init_direct_dst.sin_addr.s_addr ||
             dst.sin_port        != g.init_direct_dst.sin_port;
         if (moved || wg_timer_due(now, g.init_direct_us, min_us)) {
-            (void)send_to_peer((const uint8_t *)&g.init_msg,
-                               sizeof(g.init_msg), &dst);
+            (void)send_to_peer(g.init_msg, g.init_len, &dst);
             g.init_direct_us  = now;
             g.init_direct_dst = dst;
             sent_direct = true;
@@ -1120,7 +1160,11 @@ static void start_rekey(const char *why)
 static bool handle_handshake_response_locked(const uint8_t *buf, size_t len,
                                              bool via_relay)
 {
-    if (len != sizeof(struct wg_msg_response)) return false;
+    /* 92 B classical or 1 196 B hybrid; the handshake layer refuses the
+     * kind that does not answer the INIT in flight. Both layouts share
+     * the header (type, sender, receiver index). */
+    const bool hybrid = (len == WG_MSG_RESP_HYBRID_LEN);
+    if (!hybrid && len != WG_MSG_RESP_LEN) return false;
     const bool cold_path  = (g.state == WG_NETIF_HANDSHAKE_PENDING);
     const bool rekey_path = (g.state == WG_NETIF_UP && g.rekey_in_flight);
     if (!cold_path && !rekey_path) {
@@ -1151,10 +1195,16 @@ static bool handle_handshake_response_locked(const uint8_t *buf, size_t len,
 
     uint8_t send_key[WG_KEY_LEN], recv_key[WG_KEY_LEN];
     uint32_t remote_index = 0;
-    if (wg_handshake_process_response(&g.handshake, resp,
-                                      send_key, recv_key, &remote_index) != 0) {
-        ESP_LOGW(TAG, "handshake response rejected (path=%s)",
-                 cold_path ? "cold" : "rekey");
+    const int prc = hybrid
+        ? wg_handshake_process_response_hybrid(
+              &g.handshake, (const struct wg_msg_response_hybrid *)buf,
+              send_key, recv_key, &remote_index)
+        : wg_handshake_process_response(&g.handshake, resp,
+                                        send_key, recv_key, &remote_index);
+    if (prc != 0) {
+        ESP_LOGW(TAG, "handshake response rejected (path=%s, %s, %u B)",
+                 cold_path ? "cold" : "rekey",
+                 hybrid ? "hybrid" : "classical", (unsigned)len);
         tl_secure_zero(send_key, sizeof(send_key));
         tl_secure_zero(recv_key, sizeof(recv_key));
         return false;
@@ -1200,14 +1250,14 @@ static bool handle_handshake_response_locked(const uint8_t *buf, size_t len,
         g.state = WG_NETIF_UP;
         g.handshake_attempt = 0;
         g.stat_cold_handshakes++;
-        ESP_LOGI(TAG, "session up: remote_idx=0x%08x%s",
-                 (unsigned)remote_index, path);
+        ESP_LOGI(TAG, "session up: remote_idx=0x%08x%s%s",
+                 (unsigned)remote_index, path, hybrid ? " [hybrid-pq]" : "");
     } else {
         g.rekey_in_flight = false;
         g.rekey_attempt = 0;
         g.stat_rekeys++;
-        ESP_LOGI(TAG, "session rekeyed: remote_idx=0x%08x%s",
-                 (unsigned)remote_index, path);
+        ESP_LOGI(TAG, "session rekeyed: remote_idx=0x%08x%s%s",
+                 (unsigned)remote_index, path, hybrid ? " [hybrid-pq]" : "");
     }
     return true;
 }
@@ -2631,6 +2681,45 @@ esp_err_t wg_netif_update_peer_tailnet(uint32_t v4_be)
     g.peer.peer_tailnet_v4_be = v4_be;
     xSemaphoreGive(g.lock);
     if (wg_netif_is_up()) send_disco_advert();
+    return ESP_OK;
+}
+
+esp_err_t wg_netif_set_peer_hybrid(bool hybrid, bool replace_init)
+{
+    if (!g.initialized) return ESP_ERR_INVALID_STATE;
+    xSemaphoreTake(g.hs_lock, portMAX_DELAY);
+    if (g.peer.hybrid != hybrid) {
+        g.peer.hybrid = hybrid;
+        ESP_LOGI(TAG, "peer handshake kind: %s",
+                 hybrid ? "hybrid (IKhfs+psk2, ML-KEM-768)" : "classical (IKpsk2)");
+        /* Upstream only sets the flag (SetHybridHandshake): the next
+         * INIT, at the latest the retransmit one REKEY_TIMEOUT later,
+         * is of the new kind, and a live session keeps its keys until
+         * its next rekey. Same here, plus one shortcut: an INIT in
+         * flight is of the kind the peer now drops, so it is replaced
+         * at once — the warm start's first INIT, sent from the NVS
+         * record before this netmap, would otherwise cost the boot
+         * 5 s. Paced like every other re-send (WG_INIT_RESEND_MIN_MS
+         * since the last build), so a control plane that flips the kind
+         * on every frame costs at most what the retry timer costs
+         * anyway; the timer picks up what the pacing skips. */
+        if (replace_init && g.init_valid && handshake_pending() &&
+            wg_timer_due(now_us(), g.last_handshake_us,
+                         (int64_t)WG_INIT_RESEND_MIN_MS * 1000LL)) {
+            const bool rekey = (g.state == WG_NETIF_UP);
+            const int rc = build_and_send_init(false);
+            if (rekey) g.rekey_attempt++; else g.handshake_attempt++;
+            if (rc >= 0) {
+                ESP_LOGI(TAG, "%s init sent (attempt %d, idx=0x%08x, fresh: "
+                              "handshake kind changed%s)",
+                         rekey ? "rekey" : "handshake",
+                         rekey ? g.rekey_attempt : g.handshake_attempt,
+                         (unsigned)g.local_index,
+                         rc == 1 ? ", via DERP behind a re-send" : "");
+            }
+        }
+    }
+    xSemaphoreGive(g.hs_lock);
     return ESP_OK;
 }
 

@@ -1365,6 +1365,23 @@ static void test_init_fresh(void)
     ok("init/below-rekey-timeout", WG_INIT_FRESH_AFTER_MS < 5000);
 }
 
+/* The hybrid retry flag follows the attempt counters of the handshake
+ * being built, as wireguard-go's isRetry follows its retransmit timer. */
+static void test_init_is_retry(void)
+{
+    /* Cold: first INIT of a burst unflagged, every retransmit flagged. */
+    ok("init-retry/cold-first", !wg_init_is_retry(false, 0, 0));
+    ok("init-retry/cold-second", wg_init_is_retry(false, 0, 1));
+    ok("init-retry/cold-last", wg_init_is_retry(false, 0, 17));
+    /* A rekey left half-counted does not flag the cold handshake that
+     * follows its give-up (both counters restart), nor the reverse. */
+    ok("init-retry/cold-ignores-rekey-count", !wg_init_is_retry(false, 3, 0));
+    /* Rekey with the session up: the same, on its own counter. */
+    ok("init-retry/rekey-first", !wg_init_is_retry(true, 0, 0));
+    ok("init-retry/rekey-second", wg_init_is_retry(true, 1, 0));
+    ok("init-retry/rekey-ignores-cold-count", !wg_init_is_retry(true, 0, 4));
+}
+
 /* ---------------------------------------------------------------------
  * Simulation: the sensor (this module + the RX task's timer passes) and
  * its peer (wireguard-go's keepalive timer) over configurable paths. */
@@ -2622,6 +2639,7 @@ int main(void)
     test_unmanaged();
     test_deadline_agrees();
     test_init_fresh();
+    test_init_is_retry();
     test_sim();
     if (fails) {
         printf("test_wg_path: %d FAIL\n", fails);

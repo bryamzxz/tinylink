@@ -957,6 +957,21 @@ static inline bool wg_init_fresh_due(int64_t now, int64_t init_us)
     return wg_timer_due(now, init_us, (int64_t)WG_INIT_FRESH_AFTER_MS * 1000LL);
 }
 
+/* The hybrid handshake's retry flag (WG_HS_RETRY_FLAG): is the INIT
+ * about to be built a retry in wireguard-go's sense? Its retransmit
+ * timer calls SendHandshakeInitiation(isRetry = true); the first INIT of
+ * a handshake, of a new burst after its give-up, or towards a new static
+ * key is not one (timers.go expiredRetransmitHandshake). Here: an
+ * attempt of this handshake — the rekey's while a session is up, the
+ * cold one's otherwise — was already counted. Every builder counts its
+ * attempt after the build, and the counters restart at 0 on success, at
+ * a burst's give-up and on a new peer key. (1.4.17) */
+static inline bool wg_init_is_retry(bool session_up, int rekey_attempt,
+                                    int handshake_attempt)
+{
+    return (session_up ? rekey_attempt : handshake_attempt) > 0;
+}
+
 #ifdef __cplusplus
 }
 #endif

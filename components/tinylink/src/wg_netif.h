@@ -63,6 +63,12 @@ struct wg_netif_peer_config {
      * completed handshake (capver 144). 0 = unknown → no advertisement. */
     uint32_t self_tailnet_v4_be;
     uint32_t peer_tailnet_v4_be;
+    /* The peer speaks the hybrid post-quantum handshake (Tailscale
+     * v1.106: its capver is >= 152 and control has not disabled it — the
+     * caller's netmap rule). Both ends must agree, and they learn it
+     * from the netmap, not from the wire: a responder drops an INIT of
+     * the kind it does not expect. */
+    bool     hybrid;
 };
 
 struct wg_netif_local_config {
@@ -103,6 +109,16 @@ esp_err_t wg_netif_update_peer_endpoint(uint32_t v4_be, uint16_t port);
  * caller's task, outside the locks — call it from the long-poll task. */
 esp_err_t wg_netif_update_peer_keys(const uint8_t static_pub[WG_KEY_LEN],
                                     const uint8_t *disco_pub);
+
+/* The peer's handshake kind changed in the netmap (see
+ * wg_netif_peer_config.hybrid). Applies from the next INIT; a live
+ * session keeps its keys until its next rekey. `replace_init`: an INIT
+ * in flight is of the kind the peer now drops — replace it now (paced,
+ * WG_INIT_RESEND_MIN_MS) instead of at the next REKEY_TIMEOUT. Pass
+ * false when a new static key follows in the same update
+ * (wg_netif_update_peer_keys builds that INIT). Generates an ML-KEM-768
+ * pair in the caller's task when it re-sends: long-poll task. */
+esp_err_t wg_netif_set_peer_hybrid(bool hybrid, bool replace_init);
 
 /* The peer's DiscoKey is gone from the netmap (round 1.3.9): the session
  * runs as one started without it — no DISCO pre-filter key, no cached
