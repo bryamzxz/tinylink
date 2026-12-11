@@ -411,8 +411,9 @@ static struct {
      * wg_netif_handshake_kick and DERP-relayed response path
      * (wg_netif_inject_packet), and wg_netif_update_peer_keys /
      * wg_netif_set_peer_hybrid (long-poll task) all mutate it. Also
-     * guards g.peer.hybrid, the kind of the next INIT: written by
-     * wg_netif_set_peer_hybrid, read by build_and_send_init
+     * guards g.peer.hybrid, the kind the netmap names, and
+     * g.kind_confirmed: written by wg_netif_set_peer_hybrid and the
+     * handshake's outcomes, read by build_and_send_init
      * (wg_netif_start sets it with the rest of g.peer before the state
      * leaves IDLE, i.e. before any INIT can be built). Never taken while
      * g.lock is held (order hs_lock → g.lock), never held across rx_cb
@@ -509,6 +510,13 @@ static struct {
     int64_t                  init_relay_us;    /* last DERP copy queued, 0 = none */
     bool                     init_hybrid_retry; /* init_msg is a hybrid retry: its
                                                  * re-sends go via DERP as well */
+    /* A handshake of the kind the netmap names (g.peer.hybrid) has
+     * completed with this peer since the last start, rule change, peer
+     * key change or exhausted retry budget: the peer's netmap agrees
+     * with ours. Until then some attempts speak the other kind
+     * (wg_path.h wg_init_kind_hybrid). Under hs_lock (wg_netif_start
+     * clears it with the counters, before any INIT can be built). */
+    bool                     kind_confirmed;
 
     /* Data-plane path (round 1.3.6, wg_path.h): direct only, direct +
      * DERP, or DERP only, and the endpoint choice between pongs. Replaces
@@ -965,9 +973,20 @@ static int build_and_send_init(bool relay_wait)
         g.replaced_us    = now;
     }
     g.init_valid = false;
-    /* The kind the netmap says this peer speaks, read once per attempt:
-     * a change (wg_netif_set_peer_hybrid) applies from the next INIT. */
-    const bool hybrid = g.peer.hybrid;
+    /* The kind the netmap says this peer speaks, read once per attempt
+     * (a change, wg_netif_set_peer_hybrid, applies from the next INIT)
+     * — or the other one on a probing attempt while that kind is
+     * unconfirmed: the peer may not have been told yet what we are. */
+    const bool hybrid = wg_init_kind_hybrid(
+        g.peer.hybrid, g.peer.hybrid_capable, g.kind_confirmed,
+        g.state == WG_NETIF_UP,
+        g.state == WG_NETIF_UP ? g.rekey_attempt : g.handshake_attempt);
+    if (hybrid != g.peer.hybrid) {
+        ESP_LOGI(TAG, "no answer to the %s handshake the netmap names for this "
+                      "peer — this attempt speaks the %s one",
+                 g.peer.hybrid ? "hybrid" : "classical",
+                 hybrid ? "hybrid" : "classical");
+    }
     if (wg_handshake_init(&g.handshake,
                           g.local.static_priv,
                           g.local.static_pub,
@@ -1246,6 +1265,19 @@ static bool handle_handshake_response_locked(const uint8_t *buf, size_t len,
      * the prior session). */
     g.last_transport_recv_us = now;
     const char *path = via_relay ? " (via DERP)" : "";
+    if (hybrid == g.peer.hybrid) {
+        g.kind_confirmed = true;
+    } else {
+        /* The responder only answers the kind its own netmap names for
+         * us: control has told it something else than it told us. The
+         * session is real; the next handshake asks the netmap's kind
+         * first again. */
+        g.kind_confirmed = false;
+        ESP_LOGW(TAG, "the peer answered the %s handshake, the netmap names the "
+                      "%s one: its view of control lags ours (or ours its)",
+                 hybrid ? "hybrid" : "classical",
+                 g.peer.hybrid ? "hybrid" : "classical");
+    }
     if (cold_path) {
         g.state = WG_NETIF_UP;
         g.handshake_attempt = 0;
@@ -1906,8 +1938,13 @@ static void rx_task(void *arg)
      * chacha20.c / poly1305_donna_32.h). */
     uint8_t __attribute__((aligned(4))) buf[WG_RX_BUF_LEN];
     /* The receive timeout is the time to the next timer deadline (B7,
-     * computed at the end of every iteration); it starts at the cap. */
-    uint32_t rcv_ms = WG_RX_MAX_WAIT_MS;
+     * computed at the end of every iteration) — and for the first wait
+     * too: wg_netif_start sends the cold INIT before it creates this
+     * task. Until 1.4.19 the first wait was the 5-s cap, so on a boot
+     * where no datagram arrived in the first 2 s (DERP-only path, warm
+     * start) the quick second INIT (WG_FIRST_RETRY_MS) went out at 5 s:
+     * seen on the sensor, 5 010 ms in both warm boots that needed it. */
+    uint32_t rcv_ms = rx_plan_wait_ms();
     struct timeval tv = {.tv_sec = rcv_ms / 1000, .tv_usec = (rcv_ms % 1000) * 1000};
     setsockopt(g.sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
@@ -2037,6 +2074,9 @@ retry_timer:;
                          (WG_HANDSHAKE_MAX_RETRIES * WG_REKEY_TIMEOUT_MS) / 1000,
                          WG_HANDSHAKE_BACKOFF_MS / 1000);
                 g.handshake_attempt = 0;
+                /* A whole burst unanswered: assume nothing about what
+                 * the peer expects — the next burst probes both kinds. */
+                g.kind_confirmed = false;
                 /* Schedule the NEXT retry attempt to fire WG_HANDSHAKE_BACKOFF_MS
                  * from now: pretend last_handshake_us is in the future, so the
                  * `now - last > WG_REKEY_TIMEOUT_MS` predicate above evaluates
@@ -2169,6 +2209,10 @@ retry_timer:;
                 g.rekey_in_flight = false;
                 g.rekey_attempt = 0;
                 g.handshake_attempt = 0;
+                /* kind_confirmed stays: a bad path is the usual reason,
+                 * and the cold burst then spends every attempt on the
+                 * kind known to work. If it was the peer's netmap that
+                 * changed, that burst's give-up withdraws it. */
                 g.state = WG_NETIF_HANDSHAKE_PENDING;
                 kick_off_handshake();
             } else {
@@ -2563,6 +2607,7 @@ esp_err_t wg_netif_start(const struct wg_netif_peer_config *peer)
     g.handshake_attempt = 0;
     g.rekey_attempt = 0;
     g.rekey_in_flight = false;
+    g.kind_confirmed = false;
     g.last_handshake_completed_us = 0;
     g.last_transport_recv_us = 0;  /* watchdog disarmed until session up */
     /* Under hs_lock like every other INIT build: the DERP supervisor is
@@ -2690,23 +2735,32 @@ esp_err_t wg_netif_set_peer_hybrid(bool hybrid, bool replace_init)
     xSemaphoreTake(g.hs_lock, portMAX_DELAY);
     if (g.peer.hybrid != hybrid) {
         g.peer.hybrid = hybrid;
+        /* What the peer answers is to be seen again, and the next INIT
+         * speaks the netmap's new kind (wg_path.h). */
+        const bool rekey = (g.state == WG_NETIF_UP);
+        g.kind_confirmed = false;
+        g.rekey_attempt = 0;
+        g.handshake_attempt =
+            wg_init_attempt_after_kind_change(rekey, g.handshake_attempt);
         ESP_LOGI(TAG, "peer handshake kind: %s",
                  hybrid ? "hybrid (IKhfs+psk2, ML-KEM-768)" : "classical (IKpsk2)");
         /* Upstream only sets the flag (SetHybridHandshake): the next
          * INIT, at the latest the retransmit one REKEY_TIMEOUT later,
          * is of the new kind, and a live session keeps its keys until
          * its next rekey. Same here, plus one shortcut: an INIT in
-         * flight is of the kind the peer now drops, so it is replaced
-         * at once — the warm start's first INIT, sent from the NVS
-         * record before this netmap, would otherwise cost the boot
-         * 5 s. Paced like every other re-send (WG_INIT_RESEND_MIN_MS
-         * since the last build), so a control plane that flips the kind
-         * on every frame costs at most what the retry timer costs
-         * anyway; the timer picks up what the pacing skips. */
+         * flight of the other kind — the warm start's first, sent from
+         * the NVS record before this netmap — is replaced at once
+         * instead of at its retry. Our netmap says nothing about the
+         * peer's, so the replaced kind may have been the one it
+         * answers; the probing attempts cover that. Paced like every
+         * other re-send (WG_INIT_RESEND_MIN_MS since the last build): a
+         * control plane that flipped the kind on every frame would get
+         * one INIT per 500 ms out of this, and no more. */
+        const bool in_flight_hybrid = (g.init_len == WG_MSG_INIT_HYBRID_LEN);
         if (replace_init && g.init_valid && handshake_pending() &&
+            in_flight_hybrid != hybrid &&
             wg_timer_due(now_us(), g.last_handshake_us,
                          (int64_t)WG_INIT_RESEND_MIN_MS * 1000LL)) {
-            const bool rekey = (g.state == WG_NETIF_UP);
             const int rc = build_and_send_init(false);
             if (rekey) g.rekey_attempt++; else g.handshake_attempt++;
             if (rc >= 0) {
@@ -2763,6 +2817,7 @@ esp_err_t wg_netif_update_peer_keys(const uint8_t static_pub[WG_KEY_LEN],
         g.rekey_in_flight = false;
         g.rekey_attempt = 0;
         g.handshake_attempt = 0;
+        g.kind_confirmed = false;   /* another node: nothing known about it */
         ESP_LOGI(TAG, "peer static key changed — cold handshake");
         (void)kick_off_handshake();
     }

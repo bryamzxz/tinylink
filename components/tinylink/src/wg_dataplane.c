@@ -38,7 +38,7 @@ static uint8_t  s_peer_node_pub[32];
 static uint8_t  s_peer_disco_pub[32];
 static bool     s_peer_has_disco;
 static uint32_t s_peer_tailnet_v4_be;   /* its first /32: the TSMP advert's destination */
-static bool     s_peer_hybrid;          /* the handshake kind the session initiates */
+static bool     s_peer_hybrid;          /* the kind the netmap names (wg_netif may probe the other) */
 static uint32_t s_self_v4_be;           /* tunnel-side IPv4 the netif was attached with */
 
 /* Parse "1.2.3.4/32" → host out + numeric prefix length. Tailscale
@@ -341,6 +341,7 @@ esp_err_t wg_dataplane_start(const tinylink_keys_t *keys,
      * record standing in for it) and the capver this build advertises —
      * the one the peer applies the same rule to us with (netmap.h). */
     peer_cfg.hybrid = tl_peer_wants_hybrid(peer, TINYLINK_CAPVER);
+    peer_cfg.hybrid_capable = TINYLINK_CAPVER >= TL_HYBRID_MIN_CAPVER;
     err = wg_netif_start(&peer_cfg);
     if (err != ESP_OK) {
         /* Back to wg_netif_init's state, not a teardown (round 1.3.9):

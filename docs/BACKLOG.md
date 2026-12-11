@@ -100,7 +100,83 @@ the sensor logs in CHANGELOG.md.
   the peers (end to end, inside DERP). A hybrid X25519MLKEM768 for TLS
   needs TLS 1.3 (compiled out today) and an ML-KEM implementation
   (mbedTLS 3.6 has none). Noise and WireGuard are Tailscale's protocol:
-  post-quantum there follows upstream.
+  post-quantum there follows upstream, and upstream has started with
+  WireGuard — done here too (next item). Control's Noise IK is still
+  X25519 in v1.106.
+- **Hybrid WireGuard handshake: done (1.4.5 – 1.4.19).** The device
+  advertises capver 152 and handshakes
+  `Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s` with every peer
+  at ≥ 152 (`docs/PROTOCOL.md`, `docs/SECURITY-MODEL.md`). What it left
+  open:
+  - **Still X25519 only**, all of it upstream's to change: the control
+    protocol's Noise IK (a recording gives the netmap and, on a first
+    registration, the auth key), WireGuard's authentication and the
+    sealed static, DISCO. Upstream gives no date for refusing classical
+    handshakes; `disable-hybrid-handshakes` is its temporary rollout
+    switch, and control can hold a pair classical with it.
+  - **TLS (outer layer).** X25519MLKEM768 needs TLS 1.3, compiled out
+    today; the ML-KEM it needs is now in-tree, but mbedTLS 3.6 cannot be
+    handed an external group. Follows the IDF's mbedTLS.
+  - **A hybrid response that the direct path fragments** is lost (IP
+    reassembly is off) and recovered through DERP by the flagged retry,
+    5 s later. Never seen on the sensor; if a path shows it, the cure is
+    reassembly for that one size, not a smaller handshake.
+  - **Options measured or estimated and not taken** (owner picks; QEMU
+    instruction counts unless marked, baseline keygen 780 025 and decaps
+    895 483):
+    - `keccak_f1600` in IRAM: 1.7 KB of IRAM. The chip runs keygen in
+      3.98 ms and decaps in 4.51 ms from flash with the cache warm; what
+      IRAM would save was not measured.
+    - Seed-only decapsulation key (64 B instead of 2 400 B, −2.3 KiB of
+      `.bss`): every decapsulation then regenerates the key, ≈ 1.68 M
+      instructions instead of 0.90 M (Est.).
+    - The three working polynomials at 12 bits: −384 B of RAM, +5–10 k
+      instructions (Est.).
+    - Precomputed ζ products for ŝ (+768 B, −4.6 k per decaps), 32-bit
+      accumulators with lazy reduction (+512 B, −6 k), a block buffer
+      for the matrix sampler (+228 B, ≈ −3 %): each under 1–3 % (Est.).
+    - Hand-written assembly for `keccak_f1600`: ≈ 556 instructions per
+      round now against ≈ 515 essential — 3–5 % of a handshake's
+      ML-KEM (Est.).
+    - `-Os` for the two files: −705 B of flash, keygen +10.3 %, decaps
+      +12.4 % (measured).
+    - A stack burn after each handshake, for what the compiler spills
+      (measured residue in `crypto/keccak.h`, `SECURITY-MODEL.md`): one
+      zeroing of the handshake's stack depth per handshake; today no
+      crypto in the tree does it.
+  - **When does control tell the peers a node's new capver?** Not in
+    the first 35 minutes (2026-12-10, Tailscale's control, the sensor's
+    148 → 152: a v1.106 workstation on the tailnet kept reading
+    `Cap: 148` for it while its own session with the same collector was
+    `hybrid-pq`). The MapRequests carry 152 (lite and stream, HTTP 200)
+    and upstream's own test server takes `Cap` from exactly those. A
+    guess to test: `Cap` reaches a peer only inside a full node, i.e.
+    when something peer-visible changes (for a real client its
+    `Hostinfo.Services` change on every restart; this device's
+    peer-visible Hostinfo is its name and OS, which never change) or
+    when the peer itself reconnects to control — the collector restarts
+    nightly. Until it is known, the probe in `wg_netif` carries the
+    pair on the classical handshake and turns it hybrid at the first
+    rekey after the peer is told. If the guess holds, a peer-visible
+    field that changes with the firmware (a `Services` entry for the
+    `/stats` responder, say) would tell the peers at once: owner
+    decision, it changes what the tailnet sees of the node.
+  - **A 4.3-s stall inside the initial netmap body**, once (first boot
+    at capver 152, 27.6 KB body, stalled at 20 KB; 1.0 s in the three
+    boots after it and in the 148 boots). Not reproduced; the body
+    timing line is there to catch it again.
+  - **The first wait of `wg_rx`** was the 5-s cap, so the 2-s quick
+    retry of a cold handshake went out at 5 s on boots where nothing
+    arrived in between (DERP-only path). Fixed in 1.4.19; the same slip
+    remains for a cold INIT kicked from another task while `wg_rx`
+    already sleeps (peer re-login, kind change): up to 5 s instead
+    of 2.
+  - **The warm record and `disable-cache-network-maps`.** Capver ≥ 149
+    asks control for the `cache-network-maps` attribute; upstream's
+    client caches netmaps on disk under it and has a
+    `disable-cache-network-maps` attribute to turn that off. tinylink's
+    warm-start record (one peer, in NVS) predates both and reads
+    neither.
 - **NIST IR 8547 calendar.** The 2024 draft deprecates the 112-bit
   parameters (RSA-2048) after 2030 and disallows classical RSA / ECDSA
   after 2035. The owner reports that the final (2026-10-27) deprecates

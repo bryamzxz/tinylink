@@ -56,8 +56,8 @@ primitives we did, see [`SECURITY-MODEL.md`](SECURITY-MODEL.md).
 |                                                               |
 |  control plane (one Noise+H/2 channel reused for everything): |
 |     ts2021_client.c   Noise IK over HTTP Upgrade (:80/:443)   |
-|        │   prologue "Tailscale Control Protocol v148"         |
-|        │   (TINYLINK_CAPVER=148, clears headscale floor 116); |
+|        │   prologue "Tailscale Control Protocol v152"         |
+|        │   (TINYLINK_CAPVER=152, clears headscale floor 123); |
 |        │   consume_early_payload reads EarlyNoise as a byte   |
 |        │   STREAM across Noise records (5B magic|BE32|JSON)   |
 |        ↑                                                      |

@@ -39,6 +39,65 @@ below says what ran on the host, in QEMU and on the sensor.
 
 <!-- 1.4.x entries: newest first -->
 
+#### 1.4.19 — capver 152: the device asks for the hybrid handshake, and probes when the netmaps disagree
+
+- **`TINYLINK_CAPVER` 148 → 152** (= Tailscale v1.106). Steps 149–151
+  shown inert (149 a sentinel for the cache-network-maps attribute, in
+  our own skipped CapMap; 150 app connectors; 151 authenticated log
+  upload), 152 is the hybrid handshake of 1.4.5–1.4.18. headscale's
+  floor is now 123 (v1.86), its table maps v1.106 → 152.
+- **Hardware A/B on the sensor, against Tailscale's control and a
+  v1.106 collector** (owner rule for every capver bump):
+  - A, 1.4.17 at 148, three boots: classical, got-ip → session
+    +0.90 / +0.84 / +1.12 s, one INIT each.
+  - B, 152 with upstream's rule alone: **no session** — 63 hybrid INITs
+    in 200 s, none answered. Control accepted 152 everywhere (`/key`
+    not needed, Noise prologue, register, lite update and map stream
+    all HTTP 200) and kept telling the peers `Cap: 148` for the device,
+    so the collector expected the classical handshake and dropped the
+    rest, as wireguard-go does (`msg.HasKEM != handshake.hybridHandshake`).
+    Rolled back after 7 minutes without a tunnel.
+  - An experiment image (152 advertised, classical kept) held the
+    tunnel while a tailnet workstation polled what peers are told: still
+    148 after 22 minutes, 35 by the time of this commit — while the
+    workstation's own session with the same collector is `hybrid-pq`.
+- **The fix is the initiator's, not a workaround for one server**
+  (`wg_path.h` `wg_init_kind_hybrid`): each side applies the rule to its
+  own netmap and an initiator-only node cannot see the peer's. Until a
+  handshake of the kind its netmap names has completed, a cold burst
+  sends that kind twice (0 and 2 s) and the other kind from the third
+  INIT on, every second attempt; a rekey asks for the netmap's kind
+  first and the other 5 s later, on the old keys. Once confirmed, the
+  rule alone decides, as upstream. The responder remains the judge: a
+  session is always of a kind *its* control data names for us, and an
+  attacker who drops our hybrid INITs gets a classical INIT the peer
+  drops (`docs/PROTOCOL.md`, `docs/SECURITY-MODEL.md`). The same probe
+  makes headscale < 0.29.8 (every peer's `Cap` wrong) work.
+  - On the sensor with it, peer still told 148: session up 8.0 s after
+    got-ip through the classical probe (`the peer answered the classical
+    handshake, the netmap names the hybrid one`), every rekey completes
+    5 s late and asks for hybrid first. The pair turns hybrid at the
+    first rekey after the collector is told; that moment had not come
+    when this was committed and is what the soak is watching.
+- **Found on the way:** the first wait of `wg_rx` was the 5-s cap, so
+  the 2-s quick retry of a cold handshake fired at 5 s on boots where no
+  datagram arrived in between (5 010 ms in both warm boots that needed
+  it). It now plans its first wait like every other.
+- **Independent review of the probe** before it was flashed: no
+  correctness or security bug; its findings are in this commit — the
+  quick retry kept for the netmap's kind, a rekey that gives up no
+  longer makes the cold burst probe (bad-path recovery keeps all 12
+  attempts on the kind known to work), a kind change no longer replaces
+  an INIT that already speaks the new kind, the claim's scope stated
+  exactly (whoever delays control's updates to the peer stretches the
+  classical window; control itself can).
+- **Measured:** image 770 160 B (+544 over 1.4.18), `.dram0.bss`
+  51 744 B and IRAM unchanged, heap 147 KB free in steady state
+  (147 448 at 1.4.17), largest block 110 592 B, static worst-case stack
+  of every task unchanged. Host suite +19 cases (the schedule, over a
+  whole budget, both kinds within three cold or two rekey attempts, the
+  counters after a kind change); CI floor 3 061.
+
 #### 1.4.18 — ML-KEM-768 / Keccak: independent review, its findings, three new guards
 
 - **Review** of `crypto/mlkem768.c` and `crypto/keccak.c` by a second

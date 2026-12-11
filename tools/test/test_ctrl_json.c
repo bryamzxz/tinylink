@@ -24,7 +24,7 @@ static int g_fail;
 
 /* cJSON_PrintUnformatted output of the pre-1.3.2 register.c tree. */
 static const char *const k_golden[] = {
-    "{\"Version\":148,\"NodeKey\":\"nodekey:01080f161d242b323940474e555c636"
+    "{\"Version\":152,\"NodeKey\":\"nodekey:01080f161d242b323940474e555c636"
     "a71787f868d949ba2a9b0b7bec5ccd3da\",\"OldNodeKey\":\"nodekey:000000000"
     "0000000000000000000000000000000000000000000000000000000\",\"NLKey\":\""
     "nlpub:0000000000000000000000000000000000000000000000000000000000000000"
@@ -32,7 +32,7 @@ static const char *const k_golden[] = {
     "{\"OS\":\"esp32\",\"Hostname\":\"sensor-test\",\"IPNVersion\":\"1.3.2-"
     "tinylink\"},\"Auth\":{\"AuthKey\":\"tskey-auth-kAbCdEf1CNTRL-012345678"
     "9abcdefABCDEF\"}}",
-    "{\"Version\":148,\"NodeKey\":\"nodekey:0000000000000000000000000000000"
+    "{\"Version\":152,\"NodeKey\":\"nodekey:0000000000000000000000000000000"
     "000000000000000000000000000000000\",\"OldNodeKey\":\"nodekey:000000000"
     "0000000000000000000000000000000000000000000000000000000\",\"NLKey\":\""
     "nlpub:0000000000000000000000000000000000000000000000000000000000000000"
@@ -40,7 +40,7 @@ static const char *const k_golden[] = {
     "{\"OS\":\"esp32\",\"Hostname\":\"a\\\"b\\\\c/d\\te\\nf\\rg\\bh\\fi\\u0"
     "001j\\u001fk\x7f" "\xc3" "\xa9" "\",\"IPNVersion\":\"1.3.2-tinylink\"},\""
     "Auth\":{\"AuthKey\":\"hskey-auth-0123456789ab-\\\"\\\\\\u0002\"}}",
-    "{\"Version\":148,\"NodeKey\":\"nodekey:01080f161d242b323940474e555c636"
+    "{\"Version\":152,\"NodeKey\":\"nodekey:01080f161d242b323940474e555c636"
     "a71787f868d949ba2a9b0b7bec5ccd3da\",\"OldNodeKey\":\"nodekey:000000000"
     "0000000000000000000000000000000000000000000000000000000\",\"NLKey\":\""
     "nlpub:0000000000000000000000000000000000000000000000000000000000000000"
@@ -63,17 +63,17 @@ int main(void)
         for (int i = 0; i < 32; i++) k[i] = (uint8_t)(i * 7 + 1);
         static char out[2048];
         size_t n = 0;
-        esp_err_t e = register_build_body(148, k, "sensor-test", "1.3.2-tinylink",
+        esp_err_t e = register_build_body(152, k, "sensor-test", "1.3.2-tinylink",
                                           "tskey-auth-kAbCdEf1CNTRL-0123456789abcdefABCDEF",
                                           out, sizeof(out), &n);
         CHECK("register/golden-typical", e == ESP_OK && n == strlen(k_golden[0]) &&
                                          strcmp(out, k_golden[0]) == 0);
-        e = register_build_body(148, z,
+        e = register_build_body(152, z,
                                 "a\"b\\c/d\te\nf\rg\bh\fi\x01j\x1fk\x7f\xc3\xa9",
                                 "1.3.2-tinylink", "hskey-auth-0123456789ab-\"\\\x02",
                                 out, sizeof(out), &n);
         CHECK("register/golden-escaping", e == ESP_OK && strcmp(out, k_golden[1]) == 0);
-        e = register_build_body(148, k, "", "", "", out, sizeof(out), &n);
+        e = register_build_body(152, k, "", "", "", out, sizeof(out), &n);
         CHECK("register/golden-empty-strings", e == ESP_OK && strcmp(out, k_golden[2]) == 0);
 
         /* The body is valid JSON for our own reader, too. */
@@ -84,12 +84,12 @@ int main(void)
 
         /* Exact fit vs one byte short (the NUL counts). */
         const size_t len0 = strlen(k_golden[0]);
-        e = register_build_body(148, k, "sensor-test", "1.3.2-tinylink",
+        e = register_build_body(152, k, "sensor-test", "1.3.2-tinylink",
                                 "tskey-auth-kAbCdEf1CNTRL-0123456789abcdefABCDEF",
                                 out, len0 + 1, &n);
         CHECK("register/exact-fit", e == ESP_OK && n == len0);
         memset(out, 'X', sizeof(out));
-        e = register_build_body(148, k, "sensor-test", "1.3.2-tinylink",
+        e = register_build_body(152, k, "sensor-test", "1.3.2-tinylink",
                                 "tskey-auth-kAbCdEf1CNTRL-0123456789abcdefABCDEF",
                                 out, len0, &n);
         CHECK("register/one-short", e == ESP_ERR_INVALID_SIZE && out[len0 - 1] == '\0'
@@ -105,20 +105,20 @@ int main(void)
         const size_t head = (size_t)(auth_at - k_golden[0]);
         memcpy(want, k_golden[0], head);
         memcpy(want + head, "}", 2);
-        e = register_build_body(148, k, "sensor-test", "1.3.2-tinylink", NULL,
+        e = register_build_body(152, k, "sensor-test", "1.3.2-tinylink", NULL,
                                 out, sizeof(out), &n);
         CHECK("register/no-auth-omits-member", e == ESP_OK && n == strlen(want) &&
                                                strcmp(out, want) == 0 &&
                                                strstr(out, "Auth") == NULL);
         CHECK("register/no-auth-is-object", json_check_object(out, n) == ESP_OK);
-        e = register_build_body(148, k, "sensor-test", "1.3.2-tinylink", NULL,
+        e = register_build_body(152, k, "sensor-test", "1.3.2-tinylink", NULL,
                                 out, n + 1, &n);
         CHECK("register/no-auth-exact-fit", e == ESP_OK && n == strlen(want));
-        e = register_build_body(148, k, "sensor-test", "1.3.2-tinylink", NULL,
+        e = register_build_body(152, k, "sensor-test", "1.3.2-tinylink", NULL,
                                 out, strlen(want), &n);
         CHECK("register/no-auth-one-short", e == ESP_ERR_INVALID_SIZE);
         /* "" is still a key: the member stays (empty-strings golden). */
-        e = register_build_body(148, k, "", "", "", out, sizeof(out), &n);
+        e = register_build_body(152, k, "", "", "", out, sizeof(out), &n);
         CHECK("register/empty-auth-keeps-member", e == ESP_OK &&
                                                   strstr(out, ",\"Auth\":{\"AuthKey\":\"\"}}") != NULL);
     }

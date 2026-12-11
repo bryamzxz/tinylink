@@ -69,6 +69,10 @@ struct wg_netif_peer_config {
      * from the netmap, not from the wire: a responder drops an INIT of
      * the kind it does not expect. */
     bool     hybrid;
+    /* This build advertises capver >= 152 and may be asked for either
+     * kind: while the netmap's kind is unconfirmed, unanswered attempts
+     * alternate (wg_path.h wg_init_kind_hybrid). False: classical only. */
+    bool     hybrid_capable;
 };
 
 struct wg_netif_local_config {

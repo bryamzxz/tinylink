@@ -5,7 +5,7 @@
 **A clean-room, single-peer Tailscale-compatible node for the bare ESP32 — no PSRAM, ~741 KiB of flash, pure C.**
 
 [![CI](https://github.com/bryamzxz/tinylink/actions/workflows/build.yml/badge.svg)](https://github.com/bryamzxz/tinylink/actions/workflows/build.yml)
-[![Firmware](https://img.shields.io/badge/firmware-1.4.18-green)](CHANGELOG.md)
+[![Firmware](https://img.shields.io/badge/firmware-1.4.19-green)](CHANGELOG.md)
 [![Target](https://img.shields.io/badge/target-ESP32--WROOM%20(no%20PSRAM)-orange)](#hardware)
 [![Framework](https://img.shields.io/badge/ESP--IDF-v5.5-e7352c)](docs/BUILDING.md)
 [![Host tests](https://img.shields.io/badge/host%20KATs-546%20%C2%B7%200%20fail-brightgreen)](#testing)
@@ -33,10 +33,16 @@ the tunnel — 24/7, on a 4 MB module with 520 KiB of SRAM.
 - **Full control-plane client** — ts2021 Noise IK over TLS-Upgrade,
   HTTP/2 inside the Noise channel (in-tree client since 1.3.4; nghttp2
   before), `/machine/register`, streaming `/machine/map` long-poll with
-  KeepAlives, capability version 148 governed from a single macro.
-- **Real WireGuard, from scratch** — `Noise_IK_25519_ChaChaPoly_BLAKE2s`
+  KeepAlives, capability version 152 (= Tailscale v1.106) governed from
+  a single macro.
+- **Real WireGuard, from scratch** — `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`
   handshake, transport with RFC 6479 replay windows, make-before-break
   rekey, persistent keepalive, cross-reboot TAI64N monotonicity.
+- **Post-quantum key exchange** — Tailscale v1.106's hybrid handshake
+  (`Noise_IKhfs+psk2_25519+MLKEM768`) with every peer that speaks it:
+  in-tree ML-KEM-768 (FIPS 203) and SHA-3 / SHAKE (FIPS 202), constant
+  time, no heap, 8.5 ms of CPU per handshake on the chip. A recorded
+  tunnel stays closed to a future quantum computer.
 - **NAT traversal that actually goes direct** — STUN on the WG socket,
   DISCO ping/pong/CallMeMaybe (direct *and* DERP-relayed), outbound
   prober with txid binding, endpoint roaming, DERP TX fallback during
@@ -46,11 +52,12 @@ the tunnel — 24/7, on a 4 MB module with 520 KiB of SRAM.
   in-place re-register on server-side node loss, `esp_restart()` wedge
   last-resort. A control-plane change is a blip, not a brick.
 - **Audited, tested, measured** — three security-audit rounds closed,
-  2 733 host checks (known-answer vectors lifted from upstream, interop
-  against nghttp2 / Go HTTP/2, simulations of the data-plane timers),
+  3 061 host checks (known-answer vectors lifted from upstream and NIST,
+  interop against nghttp2 / Go HTTP/2 and the unmodified wireguard-go
+  responder, simulations of the data-plane timers),
   multi-hour hardware soaks behind every riskier change, per-PR
   CHANGELOG with flash/RAM deltas.
-- **Tiny footprint** — ~741 KiB app image (52 % of the partition free),
+- **Tiny footprint** — ~752 KiB app image (51 % of the partition free),
   static-first memory design tuned for a PSRAM-less ESP32.
 
 ## Why
@@ -64,7 +71,7 @@ cutting scope to a single peer.
 
 |                    | `tailscaled`            | MicroLink            | **tinylink**             |
 |--------------------|-------------------------|----------------------|--------------------------|
-| Footprint          | ~23 MB (~4.5 MB small)  | ~950 KiB             | **~741 KiB**             |
+| Footprint          | ~23 MB (~4.5 MB small)  | ~950 KiB             | **~752 KiB**             |
 | RAM requirement    | tens of MB              | PSRAM                | **no PSRAM (520 KiB SRAM)** |
 | Language / runtime | Go                      | —                    | **pure C, ESP-IDF v5.5** |
 | Scope              | full Tailscale          | reduced              | **single-peer sensor node** |
@@ -145,7 +152,7 @@ control plane (one Noise+HTTP/2 channel reused for everything):
 data plane (single UDP socket, demuxed):
   wg_netif.c       UDP socket + handshake + transport state machine
    ├── wg_demux.c       classify first byte: WG / DISCO / STUN
-   ├── wg_handshake.c   Noise_IK_25519_ChaChaPoly_BLAKE2s
+   ├── wg_handshake.c   Noise IKpsk2, or IKhfs + ML-KEM-768 (per peer)
    ├── wg_transport.c   ChaCha20-Poly1305 + counter
    └── handle_disco_direct  inbound DISCO ping → sealed pong via same socket
 
@@ -195,17 +202,19 @@ Three properties that are non-obvious from a casual read of the code:
    OmitPeers=true), the only shape modern Tailscale.com persists at
    CapVer ≥ 68. The long-poll Stream=true is read-only — it streams
    netmap updates but ignores any Hostinfo/Endpoints in the request.
-   The advertised CapabilityVersion is `TINYLINK_CAPVER = 148`
-   (= Tailscale v1.104, an even-minor stable release), set once in
+   The advertised CapabilityVersion is `TINYLINK_CAPVER = 152`
+   (= Tailscale v1.106, an even-minor stable release), set once in
    `components/tinylink/include/tinylink.h` and derived into the Noise
    prologue, RegisterRequest, MapRequest and `GET /key?v=`. Every step
-   143–148 is honoured — notably 144 (a TSMP disco-key advertisement
-   after every WireGuard handshake) and 147 (upstream's exact
-   Retry-After rules). It clears headscale's earlyNoise
-   `MinSupportedCapabilityVersion` floor (116 = Tailscale v1.84 as of
-   2026-10; it tracks the latest ten minor releases), which the server
+   143–152 is honoured — notably 144 (a TSMP disco-key advertisement
+   after every WireGuard handshake), 147 (upstream's exact Retry-After
+   rules) and 152 (the hybrid post-quantum WireGuard handshake, which a
+   v1.106 peer then *requires* from us). It clears headscale's earlyNoise
+   `MinSupportedCapabilityVersion` floor (123 = Tailscale v1.86 as of
+   2026-12; it tracks the latest ten minor releases), which the server
    enforces before any JSON is read and on the legacy `GET /key?v=`
-   TOFU fetch. 148 since round 1.3.0 (was 142 from round 15).
+   TOFU fetch. 152 since 1.4.19 (148 from round 1.3.0, 142 from
+   round 15).
 
 ## Quick start
 
@@ -333,11 +342,15 @@ None of these block the current sensor-→-collector path:
   time. See `tl_time.h`.
 - **CapabilityVersion has a shelf life against headscale** — its
   `MinSupportedCapabilityVersion` tracks the latest ten minor releases
-  (113 in 2026-07, 115 in 2026-09, 116 in 2026-10) and rejects both
-  `/key` and `/ts2021` below it. tinylink advertises 148 (= v1.104)
-  since round 1.3.0, ~10 headscale minor releases of headroom; each bump
-  needs a hardware A/B smoke (it changes the Noise prologue). Upstream
-  is at 149 (a 1.105-pre sentinel, deliberately not claimed).
+  (113 in 2026-07, 115 in 2026-09, 116 in 2026-10, 123 in 2026-12) and
+  rejects both `/key` and `/ts2021` below it. tinylink advertises 152
+  (= v1.106) since 1.4.19, upstream's current value; each bump needs a
+  hardware A/B smoke (it changes the Noise prologue). Peers learn a new
+  capver from control late — 35 minutes and counting on the day of the
+  152 bump — and answer only the handshake kind their netmap names, so
+  the initiator probes the other kind until its own is confirmed
+  (`docs/PROTOCOL.md`); headscale before 0.29.8 gets every peer's `Cap`
+  wrong and is covered by the same probe.
 - **The 32 KiB MapResponse body buffer is the last big static object**
   (static DRAM 59 %). The token table went 40 → 10 KiB in round 15 by
   parsing one value at a time; the body buffer needs a streaming

@@ -690,7 +690,7 @@ static void conn_down(void)
 #define AUTH "controlplane.tailscale.com"
 
 static const char kRegBody[] =
-    "{\"Version\":148,\"NodeKey\":\"nodekey:0123456789abcdef0123456789abcdef0123456789abcdef"
+    "{\"Version\":152,\"NodeKey\":\"nodekey:0123456789abcdef0123456789abcdef0123456789abcdef"
     "0123456789abcdef\",\"Hostinfo\":{\"OS\":\"esp32\",\"Hostname\":\"tinylink\"}}";
 
 static uint8_t s_resp[8192];
@@ -1034,7 +1034,7 @@ static void side_cb(const h2_side_result_t *res, void *ctx)
 }
 
 static const char kPushBody[] =
-    "{\"Version\":148,\"Compress\":\"\",\"NodeKey\":\"nodekey:0123456789abcdef0123456789abcdef"
+    "{\"Version\":152,\"Compress\":\"\",\"NodeKey\":\"nodekey:0123456789abcdef0123456789abcdef"
     "0123456789abcdef0123456789abcdef\",\"Stream\":false,\"KeepAlive\":true,\"OmitPeers\":true,"
     "\"Hostinfo\":{\"OS\":\"esp32\",\"Hostname\":\"tinylink\"},\"Endpoints\":[\"192.0.2.10:41641\"]}";
 

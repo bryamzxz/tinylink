@@ -83,10 +83,10 @@ authenticated under the Noise transport keys. `maxMessageSize=4096`,
 giving a plaintext cap of `4096 − 3 − 16 = 4077`.
 
 The Noise IK prologue is the **string**
-`"Tailscale Control Protocol v148"` (prefix `"Tailscale Control Protocol v"`
+`"Tailscale Control Protocol v152"` (prefix `"Tailscale Control Protocol v"`
 + decimal protocol version, per `controlbase/handshake.go:protocolVersionPrologue`).
 The decimal suffix is `TINYLINK_CAPVER` (the single source of truth in
-`components/tinylink/include/tinylink.h`, currently `148`); `ts2021_client.c`
+`components/tinylink/include/tinylink.h`, currently `152`); `ts2021_client.c`
 builds the prologue with `snprintf(prologue, …, TS2021_PROLOGUE_PREFIX,
 TS2021_PROTOCOL_VERSION)` where `TS2021_PROTOCOL_VERSION = TINYLINK_CAPVER`,
 and writes the same value into the cleartext BE16 header of the initiation
@@ -144,7 +144,7 @@ JSON body, fields used today:
 
 | Field               | Notes                                              |
 |---------------------|----------------------------------------------------|
-| `Version`           | `TINYLINK_CAPVER` (currently `148` = Tailscale v1.104 since round 1.3.0; 142 in M15–M16, 138 before) — the Tailscale `CapabilityVersion`, same value as the ts2021 Noise prologue/header (`register_json.h` writes `"Version":<TINYLINK_CAPVER>`). M1 hardcoded `1`, which sits below headscale's `earlyNoise` floor `MinSupportedCapabilityVersion` (`hscontrol/capver/capver_generated.go`; 113 in 2026-07, 115 in 2026-09, **116** as of 2026-10 — it tracks the latest 10 minor releases and keeps climbing) and aborts the `/ts2021` upgrade before any JSON is read. Since 2026-09 the legacy `GET /key?v=<n>` bootstrap sends the same value: headscale `5b6e1e17` gates `/key` on the same floor. Feature gating is keyed on `Hostinfo`, not `Version`. |
+| `Version`           | `TINYLINK_CAPVER` (currently `152` = Tailscale v1.106 since 1.4.19; 148 from round 1.3.0, 142 in M15–M16, 138 before) — the Tailscale `CapabilityVersion`, same value as the ts2021 Noise prologue/header (`register_json.h` writes `"Version":<TINYLINK_CAPVER>`). M1 hardcoded `1`, which sits below headscale's `earlyNoise` floor `MinSupportedCapabilityVersion` (`hscontrol/capver/capver_generated.go`; 113 in 2026-07, 115 in 2026-09, **116** as of 2026-10 — it tracks the latest 10 minor releases and keeps climbing) and aborts the `/ts2021` upgrade before any JSON is read. Since 2026-09 the legacy `GET /key?v=<n>` bootstrap sends the same value: headscale `5b6e1e17` gates `/key` on the same floor. Feature gating is keyed on `Hostinfo`, not `Version`. |
 | `NodeKey`           | `"nodekey:" + 64-hex` of NodeKey public.           |
 | `OldNodeKey`        | `"nodekey:" + 64 zeros` on first registration.     |
 | `NLKey`             | `"nlpub:" + 64 zeros` for M1 (TKA disabled). Real Ed25519 NLPrivate generation lands in M7 hardening. The field has no `omitempty` upstream, so it must be present. |
@@ -258,11 +258,54 @@ peer decides from our node as *it* sees it, and headscale delivers a
 us with the capver *we* advertise, so the capver and the handshake move
 together: `TINYLINK_CAPVER` ≥ 152 promises the hybrid handshake, and a
 build that advertises less speaks the classical one to everybody. A
-responder drops an INIT of the kind it does not expect, silently; there
-is no fallback. A change of a peer's kind applies from the next
-handshake (a live session keeps its keys until its rekey); an INIT in
-flight is replaced at once. With headscale the rule needs 0.29.8 or
-later: older servers send the viewer's capver as every peer's `Cap`.
+responder drops an INIT of the kind it does not expect, silently;
+upstream has no fallback (tinylink's initiator probes, below). A change
+of a peer's kind applies from the next handshake (a live session keeps
+its keys until its rekey); an INIT in flight is replaced at once.
+headscale before 0.29.8 sends the viewer's capver as every peer's `Cap`:
+there the rule names the hybrid handshake for peers that cannot speak
+it, and the probe lands on the classical one an attempt later.
+
+**When the two netmaps disagree.** Each side applies the rule to its
+own copy of control's state, and the copies are not the same instant.
+Measured on the sensor the day it first advertised capver 152
+(2026-12-10, Tailscale's control): for at least 5.5 minutes control
+went on handing its peers `Cap: 148` for it, so the peer — a v1.106
+node, correctly — expected the classical handshake and dropped all 63
+hybrid INITs the device sent on the strength of its own netmap. A node
+that also responds rides such a window out from the other side; an
+initiator-only node cannot see the peer's netmap, only that nobody
+answers. So the initiator does not insist (`wg_path.h`
+`wg_init_kind_hybrid`). Until a handshake of the kind its netmap names
+has completed with this peer, some attempts speak the other kind:
+
+| | attempt 0 | 1 | 2 | 3 | 4 … |
+|---|---|---|---|---|---|
+| cold handshake (boot, new peer key) | netmap's | netmap's (2 s later, flagged) | **other** (7 s) | netmap's | **other** … |
+| rekey (session up, old keys still good) | netmap's | **other** (5 s later) | netmap's | **other** | netmap's … |
+
+A rekey asks for the netmap's kind first, so a pair held classical by a
+lagging netmap turns hybrid at the first rekey after the peer is told
+(≤ 2 minutes), and until then every rekey completes 5 s late on the old
+keys. Once a handshake of the netmap's kind completes, that kind is
+confirmed and is the only one sent, as upstream; the confirmation is
+withdrawn at start, on a rule change, on a new peer key and when a cold
+burst exhausts its budget (it survives a rekey that gives up: after a
+bad-path episode the cold burst spends every attempt on the kind known
+to work). A build below capver 152 never probes.
+
+What this changes and what it does not: the session is always of a kind
+the *responder's* control data names for us at that moment — it answers
+no other. While that is "classical", upstream would have no session and
+this device has a classical one, as every session was before capver
+152; whoever can delay control's updates to the peer stretches that
+window, and control can hold it open (its trust model,
+`SECURITY-MODEL.md`). An attacker on the path who drops our hybrid INITs
+obtains a classical INIT that the peer drops, and a classical INIT
+carries nothing a hybrid one does not (the static and the timestamp are
+sealed under X25519-derived keys in both). The log names the kind of
+every session (`[hybrid-pq]` or nothing) and warns when the peer
+answered the kind the netmap does not name.
 
 **Wire format** (the classical layout with one field inserted; all
 integers little-endian):
