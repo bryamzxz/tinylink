@@ -4,9 +4,9 @@
 // ML-KEM-768 (crypto/mlkem768.c, FIPS 203). This file includes the .c, so
 // the static arithmetic is reachable:
 //  - internals against independent definitions: Compress_d / Decompress_d
-//    exhaustively for d = 1, 4, 10 (exact rationals), Barrett on every
-//    int16, Montgomery at and inside its input bound, the NTT against the
-//    O(n^2) sums of FIPS 203 (4.8)-(4.9) and its inverse, ring products
+//    exhaustively for d = 1, 4, 10 (exact rationals), red32 / freeze /
+//    mulmod over their whole input ranges, the NTT against the O(n^2) sums
+//    of FIPS 203 (4.8)-(4.9) and its inverse (also at its 4q bound), ring products
 //    through NTT ∘ basemul ∘ NTT^-1 against schoolbook multiplication mod
 //    X^256 + 1, SamplePolyCBD_2 bit by bit (Algorithm 8), and the fused
 //    stream sampler against SampleNTT (Algorithm 7) through the sponge API;
@@ -135,7 +135,7 @@ static void internal_tests(void)
     int bad = 0;
     for (unsigned d = 1; d <= 10; d++) {
         if (d != 1 && d != 4 && d != 10) continue;
-        for (uint32_t x = 0; x < Q; x++) {
+        for (uint32_t x = 0; x <= Q; x++) {   /* q too: red32's range is [0, q] */
             const uint32_t want = (uint32_t)(((uint64_t)x * (2u << d) + Q) / (2 * Q)) & ((1u << d) - 1);
             bad += compress(x, d) != want;
         }
@@ -144,31 +144,45 @@ static void internal_tests(void)
             bad += (uint32_t)decompress(y, d) != want;
         }
     }
-    report("Compress_d / Decompress_d exhaustive, d = 1, 4, 10, vs exact rounding", bad);
+    report("Compress_d on [0, q] / Decompress_d exhaustive, d = 1, 4, 10, vs exact rounding", bad);
 
+#ifdef ESP_PLATFORM
+    const int32_t red_lim = 1 << 25;   /* above every value reduced; QEMU time */
+#else
+    const int32_t red_lim = 1 << 27;
+#endif
     bad = 0;
-    for (int32_t a = -32768; a <= 32767; a++) {
-        const int16_t r = barrett_reduce((int16_t)a);
-        bad += modq(r - a) != 0 || r < -(Q - 1) / 2 || r > (Q - 1) / 2;
-        if (a > -Q && a < Q) {
-            const int16_t c = caddq((int16_t)a);
-            bad += modq(c - a) != 0 || c < 0 || c >= Q;
+    for (int32_t x = -red_lim; x <= red_lim; x++) {
+        const int32_t r = red32(x);
+        bad += r < 0 || r > Q || modq((int64_t)x - r) != 0;
+        if (x >= 0 && x <= Q) {
+            const int32_t f = freeze(x);
+            bad += f < 0 || f >= Q || modq(f - x) != 0;
         }
     }
-    report("barrett_reduce on every int16 (centred), caddq on (-q, q)", bad);
+    report("red32 in [0, q] and congruent for every |x| <= 2^27 (2^25 on the target); freeze [0, q] -> [0, q)", bad);
 
     bad = 0;
-    const int64_t rinv = powq(65536, Q - 2);
-    const int32_t lim = 32768 * Q - 1;
-    for (int t = 0; t < 400000; t++) {
-        int32_t a = t < 4 ? (t & 1 ? lim : -lim) * (t < 2 ? 1 : 0) + (t >= 2 ? (t & 1 ? lim - 1 : -lim + 1) : 0)
-                          : (int32_t)(rnd() % (2u * (uint32_t)lim + 1)) - lim;
-        const int16_t r = montgomery_reduce(a);
-        bad += modq(r - (int64_t)a % Q * rinv) != 0 || r <= -Q || r >= Q;
+    {
+        /* every zeta pair of the table and the two constants of invntt's
+         * last layer, against every b in [-2^15, 2^15) */
+        int32_t zs[130], zqs[130];
+        for (int i = 0; i < 128; i++) { zs[i] = zetas[i]; zqs[i] = zetas_q32[i]; }
+        zs[128] = -26;  zqs[128] = -33544353;
+        zs[129] = 1652; zqs[129] = 2131356555;
+        for (int i = 0; i < 130; i++) {
+            bad += modq(zs[i] * 4294967296LL - (int64_t)zqs[i] * Q) > Q / 2 + 1 &&
+                   modq((int64_t)zqs[i] * Q - zs[i] * 4294967296LL) > Q / 2 + 1;   /* z' = round(z 2^32 / q) */
+            for (int32_t b = -32768; b < 32768; b++) {
+                const int32_t r = mulmod(b, zs[i], zqs[i]);
+                bad += r < 0 || r > Q || modq((int64_t)b * zs[i] - r) != 0;
+            }
+        }
+        bad += modq(-26 * 128) != 1 || modq(1652 - (int64_t)zetas[1] * -26) != 0;
     }
-    report("montgomery_reduce = a * 2^-16 mod q, |r| < q, 400 000 inputs up to 2^15 q", bad);
+    report("mulmod(b, zeta, zeta') in [0, q] and = b zeta mod q, every |b| < 2^15, all 128 zetas + 1/128 constants", bad);
 
-    /* NTT / inverse vs the definition, inputs |f| < q */
+    /* NTT / inverse vs the definition */
     int16_t f[256], g[256], h[256];
     int64_t want[256];
     bad = 0;
@@ -179,13 +193,23 @@ static void internal_tests(void)
         ntt_naive(want, f);
         memcpy(g, f, sizeof(g));
         ntt(g);
-        for (int i = 0; i < 256; i++) bad += modq(g[i]) != want[i] || g[i] <= -8 * Q || g[i] >= 8 * Q;
-        /* inverse: invntt(x) = NTT^-1(x) * 2^16 */
-        poly_reduce(g);
+        for (int i = 0; i < 256; i++) bad += modq(g[i]) != want[i] || g[i] < 0 || g[i] > Q;
         invntt(g);
-        for (int i = 0; i < 256; i++) bad += modq(g[i]) != modq((int64_t)f[i] * 65536) || g[i] <= -Q || g[i] >= Q;
+        for (int i = 0; i < 256; i++) bad += modq(g[i]) != modq(f[i]) || g[i] < 0 || g[i] > Q;
     }
-    report("ntt vs FIPS 203 (4.8)-(4.9) sums; invntt(ntt(f)) = f * 2^16; bounds", bad);
+    report("ntt vs FIPS 203 (4.8)-(4.9) sums, output in [0, q]; invntt(ntt(f)) = f", bad);
+
+    /* invntt at its input bound: [0, 4q] (three products + e-hat) */
+    bad = 0;
+    for (int t = 0; t < RANDOM_N; t++) {
+        int64_t tmp[256];
+        for (int i = 0; i < 256; i++) f[i] = t == 0 ? 4 * Q : t == 1 ? 0 : (int16_t)(rnd() % (4 * Q + 1));
+        memcpy(g, f, sizeof(g));
+        invntt(g);
+        ntt_naive(tmp, g);   /* forward of the result must give back f mod q */
+        for (int i = 0; i < 256; i++) bad += tmp[i] != modq(f[i]) || g[i] < 0 || g[i] > Q;
+    }
+    report("invntt on inputs in [0, 4q] (all 4q, all 0, random): exact inverse, output in [0, q]", bad);
 
     /* a*b mod (X^256 + 1) through the NTT domain */
     bad = 0;
@@ -201,11 +225,13 @@ static void internal_tests(void)
                 if (i + j < 256) prod[i + j] += p; else prod[i + j - 256] -= p;
             }
         }
-        ntt(f); poly_reduce(f);
-        ntt(g); poly_reduce(g);
+        ntt(f);
+        ntt(g);
         memset(h, 0, sizeof(h));
-        for (int i = 0; i < 128; i++) basemul_acc(h + 2 * i, f[2 * i], f[2 * i + 1], g[2 * i], g[2 * i + 1], gammas[i]);
-        poly_reduce(h);
+        for (int i = 0; i < 128; i++) {
+            basemul_acc(h + 2 * i, f[2 * i], f[2 * i + 1], g[2 * i], g[2 * i + 1],
+                        zetas[64 + i / 2], zetas_q32[64 + i / 2], i & 1);
+        }
         invntt(h);
         for (int i = 0; i < 256; i++) bad += modq(h[i]) != modq(prod[i]);
     }
@@ -248,9 +274,12 @@ static void internal_tests(void)
             if (d1 < Q) a[j++] = (int16_t)d1;
             if (d2 < Q && j < 256) a[j++] = (int16_t)d2;
         }
-        for (int i = 0; i < 256; i++) g[i] = (int16_t)((int)(rnd() % Q) - Q / 2);
+        for (int i = 0; i < 256; i++) g[i] = (int16_t)(rnd() % (Q + 1));
         memset(h, 0, sizeof(h));
-        for (int i = 0; i < 128; i++) basemul_acc(h + 2 * i, a[2 * i], a[2 * i + 1], g[2 * i], g[2 * i + 1], gammas[i]);
+        for (int i = 0; i < 128; i++) {
+            basemul_acc(h + 2 * i, a[2 * i], a[2 * i + 1], g[2 * i], g[2 * i + 1],
+                        zetas[64 + i / 2], zetas_q32[64 + i / 2], i & 1);
+        }
         memset(f, 0, sizeof(f));
         stream_mul_acc(&ws.xof, f, rho, rho[32], rho[33], g);
         bad += memcmp(f, h, sizeof(f)) != 0;

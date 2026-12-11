@@ -39,6 +39,25 @@ below says what ran on the host, in QEMU and on the sensor.
 
 <!-- 1.4.x entries: newest first -->
 
+#### 1.4.9 — ML-KEM arithmetic on `MULSH`, plain residues
+
+- The baseline's Montgomery multiplication compiled to the MAC16 unit
+  with two `l32r` per butterfly, and the inverse NTT reduced every sum.
+  Now every value is a plain residue and there are two primitives on
+  `MULL` / `MULSH` (`docs/esp32/REFERENCE.md` §3.1): `mulmod(b, z, z′)`
+  = b·z − q·⌊b·z′/2³²⌋ with z′ = round(z·2³²/q) — 4 instructions, in
+  [0, q] for every |b| < 2¹⁵; and `red32(x)` — 4 instructions, in
+  [0, q] for every |x| ≤ 2²⁷. Both ranges are checked exhaustively in
+  `test_mlkem768` (the exhaustive check is what showed that ⌈2³²/q⌉
+  without the extra shift is only good to |x| ≈ 2²¹). The inverse NTT
+  reduces in two of its layers only and has the 1/128 folded into the
+  last; base multiplications sum both products in 32 bits and reduce
+  once. No division anywhere (objdump).
+- **Measured (QEMU, relative):** NTT 17 738 → 15 650; inverse 31 929 →
+  21 079; keygen 917 242 → 855 763; decaps 1 193 013 → **1 028 375**;
+  stack 468 / 488 → 436 / 456 B; flash 6 796 → 6 738 B. CI floor
+  **2 861**.
+
 #### 1.4.8 — Keccak: lane complementing
 
 - Xtensa has no and-not, so χ's `x ^ (~y & z)` cost a NOT on each of

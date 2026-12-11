@@ -3,13 +3,12 @@
 //
 // ML-KEM-768 (FIPS 203): KeyGen_internal, Decaps_internal and (tests /
 // benches only) Encaps_internal. Original code written from FIPS 203
-// (August 2024, Algorithms 6–18). The arithmetic conventions — signed
-// Montgomery reduction with R = 2^16, the zetas kept in Montgomery form,
-// Barrett reduction with v = round(2^26 / q), the inverse NTT's final
-// factor R^2/128 cancelling the basemul's R^-1 — are the well-known ones
-// of the pq-crystals Kyber reference implementation (public domain,
-// CC0-1.0); no code was copied from it. The tables are generated from
-// FIPS 203's definitions (zeta = 17, BitRev7), not transcribed.
+// (August 2024, Algorithms 6–18). The modular arithmetic is plain-domain
+// Shoup / Barrett multiplication on the LX6's MULSH (below); the layout
+// of the in-place NTT loops follows the usual reference structure (the
+// pq-crystals Kyber reference implementation, public domain CC0-1.0, no
+// code copied). The tables are generated from FIPS 203's definitions
+// (zeta = 17, BitRev7), not transcribed.
 //
 // Layout (mlkem768.h has the contract):
 //  - the matrix A-hat is never stored: each entry is sampled from rho with
@@ -22,8 +21,8 @@
 //    with c as it is produced, into one OR-accumulated difference.
 //
 // Constant time: secret-dependent data only meet additions, multiplies,
-// shifts and masks; compression is a multiply-high by ceil(2^32/q), never
-// a division by q (the KyberSlash class); the FO comparison is an OR of
+// shifts and masks; reduction and compression are multiply-highs, never a
+// division by q (the KyberSlash class); the FO comparison is an OR of
 // XORs and the key selection a mask. Only rejection sampling of A-hat from
 // the public rho branches on data.
 
@@ -50,79 +49,89 @@ _Static_assert(DK_Z_OFF + 32 == MLKEM768_DK_LEN, "dk layout");
 _Static_assert(C1_BYTES + C2_BYTES == MLKEM768_CT_LEN, "ct layout");
 _Static_assert(PK_BYTES == MLKEM768_EK_LEN, "ek layout");
 
-/* zeta^BitRev7(i) · 2^16 mod q, centred (FIPS 203 §4.3, zeta = 17). */
+/* zeta_i = zeta^BitRev7(i) mod q, centred (FIPS 203 §4.3, zeta = 17), and
+ * zeta'_i = round(zeta_i · 2^32 / q) for mulmod. Entries 64..127 double as
+ * the base-multiplication gammas: gamma_2k = zeta_64+k and gamma_2k+1 =
+ * -zeta_64+k (Algorithm 11's zeta^(2·BitRev7(i)+1); checked when generated). */
 static const int16_t zetas[128] = {
-    -1044,  -758,  -359, -1517,  1493,  1422,   287,   202,
-     -171,   622,  1577,   182,   962, -1202, -1474,  1468,
-      573, -1325,   264,   383,  -829,  1458, -1602,  -130,
-     -681,  1017,   732,   608, -1542,   411,  -205, -1571,
-     1223,   652,  -552,  1015, -1293,  1491,  -282, -1544,
-      516,    -8,  -320,  -666, -1618, -1162,   126,  1469,
-     -853,   -90,  -271,   830,   107, -1421,  -247,  -951,
-     -398,   961, -1508,  -725,   448, -1065,   677, -1275,
-    -1103,   430,   555,   843, -1251,   871,  1550,   105,
-      422,   587,   177,  -235,  -291,  -460,  1574,  1653,
-     -246,   778,  1159,  -147,  -777,  1483,  -602,  1119,
-    -1590,   644,  -872,   349,   418,   329,  -156,   -75,
-      817,  1097,   603,   610,  1322, -1285, -1465,   384,
-    -1215,  -136,  1218, -1335,  -874,   220, -1187, -1659,
-    -1185, -1530, -1278,   794, -1510,  -854,  -870,   478,
-     -108,  -308,   996,   991,   958, -1460,  1522,  1628,
+        1, -1600,  -749,   -40,  -687,   630, -1432,   848,
+     1062, -1410,   193,   797,  -543,   -69,   569, -1583,
+      296,  -882,  1339,  1476,  -283,    56, -1089,  1333,
+     1426, -1235,   535,  -447,  -936,  -450, -1355,   821,
+      289,   331,   -76, -1573,  1197, -1025, -1052, -1274,
+      650, -1352,  -816,   632,  -464,    33,  1320, -1414,
+    -1010,  1435,   807,   452,  1438,  -461,  1534,  -927,
+     -682,  -712,  1481,   648,  -855,  -219,  1227,   910,
+       17,  -568,   583,  -680,  1637,   723, -1041,  1100,
+     1409,  -667,   -48,   233,   756, -1173,  -314,  -279,
+    -1626,  1651,  -540, -1540, -1482,   952,  1461,  -642,
+      939, -1021,  -892,  -941,   733,  -992,   268,   641,
+     1584, -1031, -1292,  -109,   375,  -780, -1239,  1645,
+     1063,   319,  -556,   757, -1230,   561,  -863,  -735,
+     -525,  1092,   403,  1026,  1143, -1179,  -554,   886,
+    -1607,  1212, -1455,  1029, -1219,  -394,   885, -1175,
+};
+static const int32_t zetas_q32[128] = {
+        1290167, -2064267850,  -966335387,   -51606696,  -886345008,   812805466, -1847519726,  1094061961,
+     1370157786, -1819136043,   249002309,  1028263423,  -700560902,   -89021551,   734105254, -2042335004,
+      381889552, -1137927652,  1727534157,  1904287092,  -365117376,    72249375, -1404992306,  1719793153,
+     1839778722, -1593356747,   690239562,  -576704831, -1207596692,  -580575333, -1748176836,  1059227441,
+      372858380,   427045412,   -98052723, -2029433330,  1544330385, -1322421592, -1357256112, -1643673276,
+      838608814, -1744306333, -1052776604,   815385801,  -598637677,    42575524,  1703020976, -1824296713,
+    -1303069080,  1851390228,  1041165097,   583155668,  1855260730,  -594767174,  1979116801, -1195985186,
+     -879894171,  -918599193,  1910737929,   836028479, -1103093132,  -282546662,  1583035408,  1174052340,
+       21932846,  -732815087,   752167598,  -877313836,  2112004044,   932791035, -1343064270,  1419184147,
+     1817845876,  -860541660,   -61928036,   300609006,   975366559, -1513366368,  -405112566,  -359956706,
+    -2097812203,  2130066388,  -696690399, -1986857806, -1912028096,  1228239371,  1884934581,  -828287475,
+     1211467195, -1317260922, -1150829327, -1214047529,   945692709, -1279846067,   345764865,   826997308,
+     2043625172, -1330162596, -1666896289,  -140628247,   483812777, -1006330577, -1598517417,  2122325384,
+     1371447953,   411563403,  -717333078,   976656727, -1586905910,   723783915, -1113414472,  -948273044,
+     -677337888,  1408862808,   519937465,  1323711759,  1474661346, -1521107372,  -714752743,  1143088322,
+    -2073299022,  1563682897, -1877193576,  1327582261, -1572714068,  -508325958,  1141798155, -1515946703,
 };
 
-/* gamma_i = zeta^(2·BitRev7(i) + 1) · 2^16 mod q, centred (Algorithm 11). */
-static const int16_t gammas[128] = {
-    -1103,  1103,   430,  -430,   555,  -555,   843,  -843,
-    -1251,  1251,   871,  -871,  1550, -1550,   105,  -105,
-      422,  -422,   587,  -587,   177,  -177,  -235,   235,
-     -291,   291,  -460,   460,  1574, -1574,  1653, -1653,
-     -246,   246,   778,  -778,  1159, -1159,  -147,   147,
-     -777,   777,  1483, -1483,  -602,   602,  1119, -1119,
-    -1590,  1590,   644,  -644,  -872,   872,   349,  -349,
-      418,  -418,   329,  -329,  -156,   156,   -75,    75,
-      817,  -817,  1097, -1097,   603,  -603,   610,  -610,
-     1322, -1322, -1285,  1285, -1465,  1465,   384,  -384,
-    -1215,  1215,  -136,   136,  1218, -1218, -1335,  1335,
-     -874,   874,   220,  -220, -1187,  1187, -1659,  1659,
-    -1185,  1185, -1530,  1530, -1278,  1278,   794,  -794,
-    -1510,  1510,  -854,   854,  -870,   870,   478,  -478,
-     -108,   108,  -308,   308,   996,  -996,   991,  -991,
-      958,  -958, -1460,  1460,  1522, -1522,  1628, -1628,
-};
+/* ---- modular arithmetic ------------------------------------------------
+ *
+ * Plain residues, no Montgomery form. Two primitives, both on the LX6's
+ * MULL / MULSH (REFERENCE.md §3.1: MUL32 and MUL32_HIGH present; their
+ * latency is not documented — the X25519 field relies on the same
+ * instructions):
+ *  - mulmod(b, z, z') = b·z - q·floor(b·z' / 2^32) with z' = round(z·2^32/q)
+ *    (Shoup / Barrett multiplication by a known constant): mull, mulsh,
+ *    mull, sub. In [0, q] for every |b| < 2^15 (the floor is off by at most
+ *    the 2^-18 rounding term, below the 1/q step of b·z/q);
+ *  - red32(x) = x - q·floor(x·floor(2^37/q) / 2^37): mulsh, srai, mull, sub.
+ *    In [0, q] for every |x| <= 2^27 (exhaustive search; the largest value
+ *    reduced here is a base-multiplication sum, < 2^24.8).
+ * Both are exhaustively checked over those ranges in test_mlkem768.c. The
+ * previous Montgomery code compiled to the MAC16 unit (mul.aa.ll /
+ * mula.aa.ll / rsr.acclo) with two l32r per butterfly; these are plain
+ * 32-bit multiplies with q and the constants in registers. */
 
-/* ---- modular arithmetic ------------------------------------------------ */
-
-/* a · 2^-16 mod q in (-q, q), for |a| < 2^15 · q. 62209 = q^-1 mod 2^16. */
-static inline int16_t montgomery_reduce(int32_t a)
+static inline int32_t mulmod(int32_t b, int32_t z, int32_t zq)
 {
-    const int16_t t = (int16_t)(uint16_t)((uint32_t)a * 62209u);
-    return (int16_t)((a - (int32_t)t * Q) >> 16);
+    const int32_t h = (int32_t)(((int64_t)b * zq) >> 32);
+    return b * z - h * Q;
 }
 
-static inline int16_t fqmul(int16_t a, int16_t b)
+static inline int32_t red32(int32_t x)
 {
-    return montgomery_reduce((int32_t)a * b);
+    const int32_t h = (int32_t)(((int64_t)x * 41285357) >> 32) >> 5;
+    return x - h * Q;
 }
 
-/* Centred representative of a mod q, in [-(q-1)/2, (q-1)/2], any int16. */
-static inline int16_t barrett_reduce(int16_t a)
+/* [0, q] -> [0, q) (ByteEncode12 needs the canonical value). */
+static inline int32_t freeze(int32_t x)
 {
-    const int32_t v = 20159;   /* round(2^26 / q) */
-    const int16_t t = (int16_t)((v * a + (1 << 25)) >> 26);
-    return (int16_t)(a - t * Q);
+    const int32_t t = x - Q;
+    return t + ((t >> 31) & Q);
 }
 
-/* (-q, q) -> [0, q). */
-static inline int16_t caddq(int16_t a)
-{
-    return (int16_t)(a + ((a >> 15) & Q));
-}
-
-/* Compress_d(x) = round(2^d · x / q) mod 2^d for x in [0, q), d in {1, 4,
+/* Compress_d(x) = round(2^d · x / q) mod 2^d for x in [0, q], d in {1, 4,
  * 10}: floor((x·2^d + 1664) / q) with the division done as a multiply-high
- * by ceil(2^32 / q) = 1290168 (exact for every x < q and these d: checked
- * exhaustively in test_mlkem768.c). Never `/ q`: a division's latency is
- * operand-dependent (KyberSlash). */
+ * by ceil(2^32 / q) = 1290168 (exact for every x <= q and these d: checked
+ * exhaustively in test_mlkem768.c; x = q gives 0, as x = 0 does). Never
+ * `/ q`: a division's latency is operand-dependent (KyberSlash). */
 static inline uint32_t compress(uint32_t x, unsigned d)
 {
     const uint32_t n = (x << d) + 1664;
@@ -137,76 +146,90 @@ static inline int16_t decompress(uint32_t y, unsigned d)
 
 /* ---- NTT (FIPS 203 Algorithms 9–11) ------------------------------------ */
 
-/* In place, input |r| < q, output |r| < 8q in the bit-reversed order of
- * Algorithm 9. */
+/* In place, input |r| < q, output in [0, q] (bit-reversed order of
+ * Algorithm 9). Each layer adds at most q to |r|; the last one reduces. */
 static void ntt(int16_t r[MLKEM768_N])
 {
     unsigned k = 1;
-    for (unsigned len = 128; len >= 2; len >>= 1) {
+    for (unsigned len = 128; len >= 4; len >>= 1) {
         for (unsigned start = 0; start < MLKEM768_N; start += 2 * len) {
-            const int16_t zeta = zetas[k++];
+            const int32_t z = zetas[k], zq = zetas_q32[k];
+            k++;
             for (unsigned j = start; j < start + len; j++) {
-                const int16_t t = fqmul(zeta, r[j + len]);
-                r[j + len] = (int16_t)(r[j] - t);
-                r[j] = (int16_t)(r[j] + t);
+                const int32_t t = mulmod(r[j + len], z, zq), a = r[j];
+                r[j + len] = (int16_t)(a - t);
+                r[j] = (int16_t)(a + t);
             }
+        }
+    }
+    for (unsigned start = 0; start < MLKEM768_N; start += 4) {   /* len = 2 */
+        const int32_t z = zetas[k], zq = zetas_q32[k];
+        k++;
+        for (unsigned j = start; j < start + 2; j++) {
+            const int32_t t = mulmod(r[j + 2], z, zq), a = r[j];
+            r[j + 2] = (int16_t)red32(a - t);
+            r[j] = (int16_t)red32(a + t);
         }
     }
 }
 
-/* In place, input |r| < q (centred), output |r| < q and multiplied by
- * 2^16 (the final factor is 2^32 / 128 · 2^-16), which cancels the 2^-16
- * the base multiplications leave. */
+/* In place, input in [0, 4q], output in [0, q], including the 1/128 of
+ * Algorithm 10 (folded into the last layer). The sums double per layer:
+ * they are reduced in layers 1 and 4, so they never exceed 8q < 2^15. */
 static void invntt(int16_t r[MLKEM768_N])
 {
-    const int16_t f = 1441;   /* 2^32 / 128 mod q */
     unsigned k = 127;
-    for (unsigned len = 2; len <= 128; len <<= 1) {
+    for (unsigned len = 2; len <= 64; len <<= 1) {
+        const int reduce = len == 2 || len == 16;
         for (unsigned start = 0; start < MLKEM768_N; start += 2 * len) {
-            const int16_t zeta = zetas[k--];
+            const int32_t z = zetas[k], zq = zetas_q32[k];
+            k--;
             for (unsigned j = start; j < start + len; j++) {
-                const int16_t t = r[j];
-                r[j] = barrett_reduce((int16_t)(t + r[j + len]));
-                r[j + len] = fqmul(zeta, (int16_t)(r[j + len] - t));
+                const int32_t a = r[j], b = r[j + len];
+                r[j] = (int16_t)(reduce ? red32(a + b) : a + b);
+                r[j + len] = (int16_t)mulmod(b - a, z, zq);
             }
         }
     }
-    for (unsigned j = 0; j < MLKEM768_N; j++) {
-        r[j] = fqmul(r[j], f);
+    /* len = 128 with f = 128^-1 = -26 and zeta_1 · f = 1652 (mod q) */
+    for (unsigned j = 0; j < 128; j++) {
+        const int32_t a = r[j], b = r[j + 128];
+        r[j] = (int16_t)mulmod(a + b, -26, -33544353);
+        r[j + 128] = (int16_t)mulmod(b - a, 1652, 2131356555);
     }
 }
 
-static void poly_reduce(int16_t r[MLKEM768_N])
+/* (c0, c1) += BaseCaseMultiply(a0, a1, b0, b1, ±zeta) (Algorithm 12),
+ * gamma = zeta for neg = 0, -zeta for neg = 1: the products are summed in
+ * 32 bits and reduced once each. a < 4096, b in [0, q] (or |b| <= q), so
+ * |c| < 2 · 4096 · q < 2^24.8, inside red32's range. Adds <= q to each c. */
+static inline void basemul_acc(int16_t c[2], int32_t a0, int32_t a1, int32_t b0, int32_t b1,
+                               int32_t z, int32_t zq, int neg)
 {
-    for (unsigned j = 0; j < MLKEM768_N; j++) {
-        r[j] = barrett_reduce(r[j]);
-    }
+    const int32_t g = mulmod(b1, z, zq);
+    const int32_t c0 = neg ? a0 * b0 - a1 * g : a0 * b0 + a1 * g;
+    const int32_t c1 = a0 * b1 + a1 * b0;
+    c[0] = (int16_t)(c[0] + red32(c0));
+    c[1] = (int16_t)(c[1] + red32(c1));
 }
 
-/* (c0, c1) += BaseCaseMultiply(a0, a1, b0, b1, gamma) · 2^-16 (Algorithm 12),
- * each term < q in magnitude. */
-static inline void basemul_acc(int16_t c[2], int16_t a0, int16_t a1,
-                               int16_t b0, int16_t b1, int16_t gamma)
-{
-    c[0] = (int16_t)(c[0] + fqmul(fqmul(a1, b1), gamma) + fqmul(a0, b0));
-    c[1] = (int16_t)(c[1] + fqmul(a0, b1) + fqmul(a1, b0));
-}
-
-/* acc += a ∘ b · 2^-16, a read from its ByteEncode12 form (values < 4096:
- * ByteDecode12's "mod q" is left to the arithmetic, which is exact for
- * them), |b| < q. */
+/* acc += a ∘ b, a read from its ByteEncode12 form (values < 4096:
+ * ByteDecode12's "mod q" is left to the arithmetic, exact for them), b in
+ * [0, q]. Two pairs per gamma: 6 bytes, 4 coefficients. */
 static void basemul_acc_packed(int16_t acc[MLKEM768_N], const uint8_t a[POLY_BYTES],
                                const int16_t b[MLKEM768_N])
 {
-    for (unsigned i = 0; i < MLKEM768_N / 2; i++) {
-        const uint8_t *p = a + 3 * i;
-        const int16_t a0 = (int16_t)((p[0] | ((uint16_t)p[1] << 8)) & 0xfff);
-        const int16_t a1 = (int16_t)((p[1] >> 4) | ((uint16_t)p[2] << 4));
-        basemul_acc(acc + 2 * i, a0, a1, b[2 * i], b[2 * i + 1], gammas[i]);
+    for (unsigned k = 0; k < MLKEM768_N / 4; k++) {
+        const uint8_t *p = a + 6 * k;
+        const int32_t z = zetas[64 + k], zq = zetas_q32[64 + k];
+        const int32_t a0 = (p[0] | (p[1] << 8)) & 0xfff, a1 = (p[1] >> 4) | (p[2] << 4);
+        const int32_t a2 = (p[3] | (p[4] << 8)) & 0xfff, a3 = (p[4] >> 4) | (p[5] << 4);
+        basemul_acc(acc + 4 * k, a0, a1, b[4 * k], b[4 * k + 1], z, zq, 0);
+        basemul_acc(acc + 4 * k + 2, a2, a3, b[4 * k + 2], b[4 * k + 3], z, zq, 1);
     }
 }
 
-/* acc += SampleNTT(rho || x || y) ∘ b · 2^-16 (Algorithm 7 fused with
+/* acc += SampleNTT(rho || x || y) ∘ b (Algorithm 7 fused with
  * Algorithm 11). The SHAKE128 output is read in place, three bytes at a
  * time (168 = 56 · 3, so a triple never straddles a block); the sampled
  * coefficients go into the product as soon as a pair is complete, so the
@@ -240,7 +263,8 @@ static void stream_mul_acc(keccak_ctx_t *xof, int16_t acc[MLKEM768_N],
                     a0 = (int16_t)d[t];
                     have = 1;
                 } else {
-                    basemul_acc(acc + 2 * i, a0, (int16_t)d[t], b[2 * i], b[2 * i + 1], gammas[i]);
+                    basemul_acc(acc + 2 * i, a0, d[t], b[2 * i], b[2 * i + 1],
+                                zetas[64 + (i >> 1)], zetas_q32[64 + (i >> 1)], (int)(i & 1));
                     have = 0;
                     if (++i == MLKEM768_N / 2) {
                         return;
@@ -295,11 +319,11 @@ static void poly_tobytes(uint8_t r[POLY_BYTES], const int16_t a[MLKEM768_N])
     }
 }
 
-/* Centred / (-q, q) -> canonical [0, q), in place. */
+/* |r| <= 2^15 -> canonical [0, q), in place (before ByteEncode12). */
 static void poly_canonical(int16_t r[MLKEM768_N])
 {
     for (unsigned j = 0; j < MLKEM768_N; j++) {
-        r[j] = caddq(barrett_reduce(r[j]));
+        r[j] = (int16_t)freeze(red32(r[j]));
     }
 }
 
@@ -318,8 +342,7 @@ static uint32_t pke_encrypt(mlkem768_ws_t *ws, uint8_t *out, const uint8_t *cmp,
     /* y-hat = NTT(y), y_j = CBD_2(PRF(r, j)) */
     for (unsigned j = 0; j < K; j++) {
         cbd2(ws->poly[j], prf(&ws->xof, r, (uint8_t)j), 0);
-        ntt(ws->poly[j]);
-        poly_reduce(ws->poly[j]);
+        ntt(ws->poly[j]);   /* -> [0, q] */
     }
 
     /* u_i = NTT^-1(sum_j A-hat[j][i] ∘ y-hat_j) + e1_i, compressed to 10
@@ -330,15 +353,13 @@ static uint32_t pke_encrypt(mlkem768_ws_t *ws, uint8_t *out, const uint8_t *cmp,
         for (unsigned j = 0; j < K; j++) {
             stream_mul_acc(&ws->xof, acc, rho, (uint8_t)i, (uint8_t)j, ws->poly[j]);
         }
-        poly_reduce(acc);
-        invntt(acc);
+        invntt(acc);   /* [0, 3q] -> [0, q] */
         cbd2(acc, prf(&ws->xof, r, (uint8_t)(K + i)), 1);
-        poly_canonical(acc);
         for (unsigned g = 0; g < MLKEM768_N / 4; g++) {
-            const uint32_t t0 = compress((uint32_t)acc[4 * g + 0], 10);
-            const uint32_t t1 = compress((uint32_t)acc[4 * g + 1], 10);
-            const uint32_t t2 = compress((uint32_t)acc[4 * g + 2], 10);
-            const uint32_t t3 = compress((uint32_t)acc[4 * g + 3], 10);
+            const uint32_t t0 = compress((uint32_t)red32(acc[4 * g + 0]), 10);
+            const uint32_t t1 = compress((uint32_t)red32(acc[4 * g + 1]), 10);
+            const uint32_t t2 = compress((uint32_t)red32(acc[4 * g + 2]), 10);
+            const uint32_t t3 = compress((uint32_t)red32(acc[4 * g + 3]), 10);
             const uint8_t b0 = (uint8_t)t0;
             const uint8_t b1 = (uint8_t)((t0 >> 8) | (t1 << 2));
             const uint8_t b2 = (uint8_t)((t1 >> 6) | (t2 << 4));
@@ -361,17 +382,15 @@ static uint32_t pke_encrypt(mlkem768_ws_t *ws, uint8_t *out, const uint8_t *cmp,
         for (unsigned j = 0; j < K; j++) {
             basemul_acc_packed(acc, ek + POLY_BYTES * j, ws->poly[j]);
         }
-        poly_reduce(acc);
         invntt(acc);
         cbd2(acc, prf(&ws->xof, r, (uint8_t)(2 * K)), 1);
         for (unsigned i = 0; i < MLKEM768_N; i++) {
             const int16_t mu = (int16_t)(-(int16_t)((m[i >> 3] >> (i & 7)) & 1) & 1665);
             acc[i] = (int16_t)(acc[i] + mu);
         }
-        poly_canonical(acc);
         for (unsigned i = 0; i < MLKEM768_N / 2; i++) {
-            const uint8_t b = (uint8_t)(compress((uint32_t)acc[2 * i], 4)
-                                        | (compress((uint32_t)acc[2 * i + 1], 4) << 4));
+            const uint8_t b = (uint8_t)(compress((uint32_t)red32(acc[2 * i]), 4)
+                                        | (compress((uint32_t)red32(acc[2 * i + 1]), 4) << 4));
             const size_t o = C1_BYTES + i;
             if (out) {
                 out[o] = b;
@@ -399,18 +418,15 @@ static void pke_decrypt(mlkem768_ws_t *ws, const uint8_t ct[MLKEM768_CT_LEN],
             u[4 * g + 2] = decompress(((uint32_t)(p[2] >> 4) | ((uint32_t)p[3] << 4)) & 0x3ff, 10);
             u[4 * g + 3] = decompress(((uint32_t)(p[3] >> 6) | ((uint32_t)p[4] << 2)) & 0x3ff, 10);
         }
-        ntt(u);
-        poly_reduce(u);
+        ntt(u);   /* -> [0, q] */
         basemul_acc_packed(acc, dk_pke + POLY_BYTES * j, u);
     }
-    poly_reduce(acc);
-    invntt(acc);
+    invntt(acc);   /* [0, 3q] -> [0, q] */
     /* w = v' - NTT^-1(...); m' = ByteEncode_1(Compress_1(w)) */
     memset(ws->m, 0, sizeof(ws->m));
     for (unsigned i = 0; i < MLKEM768_N; i++) {
         const uint32_t nib = (ct[C1_BYTES + (i >> 1)] >> (4 * (i & 1))) & 0x0f;
-        int16_t w = (int16_t)(decompress(nib, 4) - acc[i]);
-        w = caddq(barrett_reduce(w));
+        const int32_t w = red32(decompress(nib, 4) - acc[i]);
         ws->m[i >> 3] |= (uint8_t)(compress((uint32_t)w, 1) << (i & 7));
     }
 }
@@ -435,26 +451,19 @@ void mlkem768_keygen(mlkem768_ws_t *ws, uint8_t ek[MLKEM768_EK_LEN],
     for (unsigned i = 0; i < K; i++) {
         cbd2(ws->poly[i], prf(&ws->xof, sigma, (uint8_t)i), 0);
         ntt(ws->poly[i]);
-        poly_canonical(ws->poly[i]);
+        poly_canonical(ws->poly[i]);   /* [0, q] -> [0, q) */
         poly_tobytes(dk + DK_PKE_OFF + POLY_BYTES * i, ws->poly[i]);
     }
 
     /* t-hat_i = sum_j A-hat[i][j] ∘ s-hat_j + e-hat_i, A-hat[i][j] =
-     * SampleNTT(rho || j || i). e-hat_i is scaled by 2^-16 first so that the
-     * whole row carries the basemul's 2^-16, removed by one multiplication
-     * by 2^32 mod q (1353) at the end. */
+     * SampleNTT(rho || j || i): e-hat_i in [0, q] plus three products in
+     * [0, q] each. */
     for (unsigned i = 0; i < K; i++) {
         int16_t *acc = ws->acc;
         cbd2(acc, prf(&ws->xof, sigma, (uint8_t)(K + i)), 0);
         ntt(acc);
-        for (unsigned j = 0; j < MLKEM768_N; j++) {
-            acc[j] = montgomery_reduce(acc[j]);
-        }
         for (unsigned j = 0; j < K; j++) {
             stream_mul_acc(&ws->xof, acc, rho, (uint8_t)j, (uint8_t)i, ws->poly[j]);
-        }
-        for (unsigned j = 0; j < MLKEM768_N; j++) {
-            acc[j] = fqmul(acc[j], 1353);
         }
         poly_canonical(acc);
         poly_tobytes(ek + POLY_BYTES * i, acc);
