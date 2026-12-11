@@ -279,3 +279,266 @@ esp_err_t tinylink_bench_x25519(void)
 }
 
 #endif /* CONFIG_TINYLINK_BENCH_AEAD */
+
+#if CONFIG_TINYLINK_BENCH_MLKEM
+
+/* ML-KEM-768 (crypto/mlkem768.c, CONFIG_TINYLINK_BENCH_MLKEM). Lines, in
+ * order (tag bench-mlkem):
+ *   ws <n> B
+ *   KAT keygen ACVP tcId 26 (SHA3-256 of ek, dk): OK
+ *   KAT Go TestAccumulated x100 (keygen, encaps, decaps, rejection): OK
+ *   <op> cycles min..max over N, <us> us     (keygen, encaps, decaps
+ *                                             valid / invalid)
+ *   stack <op> <n> B                          (below the caller's sp)
+ *   decaps input <i>: <min>..<max> cycles     (8 ciphertexts, 3 runs)
+ *   decaps timing probe: per-input minimum a..b, spread s; jitter j
+ *   done in <ms> ms
+ * Each timed call runs with this core's interrupts masked (a few ms per
+ * call; nothing else is up yet), so a cycle count is the call's own; flash
+ * cache misses still differ between runs, hence the min..max. The stack
+ * depth comes from a fresh task whose stack below its sp is repainted
+ * before the call and scanned after it (interrupts masked again), so it
+ * is the call's frames and register spills only: a task budget adds the
+ * per-task overhead tools/stack_worst.py states (368 B). The probe: the
+ * same dk, eight ciphertexts (two valid, single-bit / single-byte
+ * tampered, all-0, all-1, pseudo-random); decaps has no data-dependent
+ * branch or index, so the per-input minima should agree to within the
+ * same-input jitter. Encaps is compiled in for this (CMakeLists.txt:
+ * MLKEM768_WITH_ENCAPS on mlkem768.c and this file). */
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+
+#include "esp_cpu.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+#include "crypto/keccak.h"
+#include "crypto/mlkem768.h"
+
+#ifndef MLKEM768_WITH_ENCAPS
+#error "CONFIG_TINYLINK_BENCH_MLKEM: build mlkem768.c and this file with MLKEM768_WITH_ENCAPS"
+#endif
+
+static const char *TAG_K = "bench-mlkem";
+
+static mlkem768_ws_t s_ws;
+static uint8_t s_ek[MLKEM768_EK_LEN], s_dk[MLKEM768_DK_LEN];
+static uint8_t s_ct[MLKEM768_CT_LEN], s_ct2[MLKEM768_CT_LEN];
+static uint8_t s_ss[MLKEM768_SS_LEN], s_ss2[MLKEM768_SS_LEN];
+
+/* NIST ACVP-Server ML-KEM-keyGen-FIPS203 internalProjection.json, tcId 26
+ * (the first ML-KEM-768 case): d || z, and SHA3-256 of its ek and dk —
+ * the same values as tools/test/mlkem768_kat.h. */
+static const uint8_t k_seed[64] = {
+    0x66,0x2f,0x99,0x1d,0x44,0xc8,0x4d,0x25,0x80,0xdd,0x89,0x39,0x39,0x68,0xec,0x2d,
+    0xdd,0x33,0xb9,0x05,0x19,0x5c,0x35,0x96,0xec,0x52,0x93,0xcd,0x71,0x4f,0x78,0xcb,
+    0xc8,0x43,0xf5,0x58,0x3d,0x31,0xb7,0x59,0x3c,0x28,0x85,0x9d,0xa3,0xa1,0x27,0x76,
+    0x4d,0x12,0x43,0x52,0xb6,0xa7,0xcc,0x5b,0x87,0xd7,0x4f,0xfc,0x22,0x89,0x4e,0x05 };
+static const uint8_t k_ek_sha3[32] = {
+    0xfc,0x9c,0xb4,0x0f,0x71,0xa8,0xc3,0xd4,0x22,0x87,0x01,0x2f,0xa2,0x24,0xbb,0xa2,
+    0x34,0xce,0x4c,0xa6,0x19,0xb7,0x2a,0x9a,0x56,0x41,0xe6,0x10,0xeb,0xb8,0x71,0xe5 };
+static const uint8_t k_dk_sha3[32] = {
+    0x9a,0x9a,0xd7,0xb1,0xd3,0x49,0xae,0xbd,0x64,0x27,0x2a,0x4a,0x9a,0x7d,0xec,0xa3,
+    0x0d,0x83,0xb4,0xbe,0x65,0xce,0x04,0x68,0xf8,0x72,0x95,0x02,0x5b,0xfb,0x4d,0xef };
+/* Go crypto/mlkem TestAccumulated (mlkem_test.go), 100 iterations: the
+ * SHAKE128 digest of every ek, ct, K and rejection K (test_mlkem768.c). */
+static const uint8_t k_acc100[32] = {
+    0x11,0x14,0xb1,0xb6,0x69,0x9e,0xd1,0x91,0x73,0x4f,0xa3,0x39,0x37,0x6a,0xfa,0x7e,
+    0x28,0x5c,0x9e,0x6a,0xcf,0x6f,0xf0,0x17,0x7d,0x34,0x66,0x96,0xce,0x56,0x44,0x15 };
+
+static bool kat_accumulated(void)
+{
+    keccak_ctx_t s, o;
+    uint8_t seed[64], msg[32], out[32];
+    bool ok = true;
+    shake128_init(&s);
+    shake_finalize(&s);
+    shake128_init(&o);
+    for (int i = 0; i < 100; i++) {
+        keccak_squeeze(&s, seed, sizeof(seed));
+        mlkem768_keygen(&s_ws, s_ek, s_dk, seed);
+        keccak_absorb(&o, s_ek, sizeof(s_ek));
+        keccak_squeeze(&s, msg, sizeof(msg));
+        ok &= mlkem768_encaps(&s_ws, s_ct, s_ss, s_ek, msg) == 0;
+        keccak_absorb(&o, s_ct, sizeof(s_ct));
+        keccak_absorb(&o, s_ss, sizeof(s_ss));
+        mlkem768_decaps(&s_ws, s_ss2, s_ct, s_dk);
+        ok &= memcmp(s_ss, s_ss2, 32) == 0;
+        keccak_squeeze(&s, s_ct, sizeof(s_ct));
+        mlkem768_decaps(&s_ws, s_ss2, s_ct, s_dk);
+        keccak_absorb(&o, s_ss2, sizeof(s_ss2));
+    }
+    shake_finalize(&o);
+    keccak_squeeze(&o, out, sizeof(out));
+    return ok && memcmp(out, k_acc100, 32) == 0;
+}
+
+enum { OP_EMPTY, OP_KEYGEN, OP_ENCAPS, OP_DECAPS, OP_DECAPS_BAD, OP_COUNT };
+static const char *const k_op_name[OP_COUNT] = {
+    "empty", "keygen", "encaps", "decaps valid", "decaps invalid" };
+static const uint8_t k_msg[32] = { 0x6d, 0x6c, 0x6b, 0x65, 0x6d };
+
+static void __attribute__((noinline)) run_op(int op)
+{
+    switch (op) {
+    case OP_KEYGEN: mlkem768_keygen(&s_ws, s_ek, s_dk, k_seed); break;
+    case OP_ENCAPS: (void)mlkem768_encaps(&s_ws, s_ct, s_ss, s_ek, k_msg); break;
+    case OP_DECAPS: mlkem768_decaps(&s_ws, s_ss2, s_ct, s_dk); break;
+    case OP_DECAPS_BAD: mlkem768_decaps(&s_ws, s_ss2, s_ct2, s_dk); break;
+    default: __asm__ volatile("" ::: "memory"); break;
+    }
+}
+
+static uint32_t timed_op(int op, int64_t *us)
+{
+    portDISABLE_INTERRUPTS();
+    const int64_t t0 = esp_timer_get_time();
+    const uint32_t c0 = esp_cpu_get_cycle_count();
+    run_op(op);
+    const uint32_t c = esp_cpu_get_cycle_count() - c0;
+    *us = esp_timer_get_time() - t0;
+    portENABLE_INTERRUPTS();
+    return c;
+}
+
+static volatile int s_stk_op, s_stk_done;
+static volatile uint32_t s_stk_depth;
+
+static void stack_task(void *arg)
+{
+    (void)arg;
+    uint32_t sp;
+    __asm__ volatile("mov %0, a1" : "=r"(sp));
+    portDISABLE_INTERRUPTS();
+    /* Repaint below sp (the task's initial context frame left bytes
+     * there). Inline, no call: a callee's frame would be below sp. */
+    volatile uint32_t *const base = (volatile uint32_t *)pxTaskGetStackStart(NULL);
+    for (volatile uint32_t *w = base; (uint32_t)(uintptr_t)w < sp; w++) {
+        *w = 0xa5a5a5a5u;
+    }
+    run_op(s_stk_op);
+    const volatile uint32_t *w = base;
+    while (*w == 0xa5a5a5a5u) {
+        w++;
+    }
+    portENABLE_INTERRUPTS();
+    s_stk_depth = sp - (uint32_t)(uintptr_t)w;
+    s_stk_done = 1;
+    vTaskDelete(NULL);
+}
+
+static uint32_t stack_of(int op)
+{
+    s_stk_op = op;
+    s_stk_done = 0;
+    if (xTaskCreatePinnedToCore(stack_task, "mlkem_stk", 4096, NULL, uxTaskPriorityGet(NULL) + 1,
+                                NULL, xPortGetCoreID()) != pdPASS) {
+        return 0;
+    }
+    while (!s_stk_done) {
+        vTaskDelay(1);
+    }
+    return s_stk_depth;
+}
+
+esp_err_t tinylink_bench_mlkem(void)
+{
+    const int64_t t_start = esp_timer_get_time();
+    uint8_t h[32];
+    ESP_LOGI(TAG_K, "ws %u B", (unsigned)sizeof(s_ws));
+
+    mlkem768_keygen(&s_ws, s_ek, s_dk, k_seed);
+    sha3_256(h, s_ek, sizeof(s_ek));
+    bool ok = memcmp(h, k_ek_sha3, 32) == 0;
+    sha3_256(h, s_dk, sizeof(s_dk));
+    ok = ok && memcmp(h, k_dk_sha3, 32) == 0;
+    ESP_LOGI(TAG_K, "KAT keygen ACVP tcId 26 (SHA3-256 of ek, dk): %s", ok ? "OK" : "MISMATCH");
+    const bool ok_acc = kat_accumulated();
+    ESP_LOGI(TAG_K, "KAT Go TestAccumulated x100 (keygen, encaps, decaps, rejection): %s",
+             ok_acc ? "OK" : "MISMATCH");
+    if (!ok || !ok_acc) {
+        return ESP_FAIL;
+    }
+
+    /* the timed key pair, a valid ciphertext and a tampered one */
+    run_op(OP_KEYGEN);
+    run_op(OP_ENCAPS);
+    memcpy(s_ct2, s_ct, sizeof(s_ct2));
+    s_ct2[MLKEM768_CT_LEN / 2] ^= 0x10;
+    run_op(OP_DECAPS);
+    if (memcmp(s_ss, s_ss2, 32) != 0) {
+        ESP_LOGE(TAG_K, "decaps(encaps) mismatch — bench aborted");
+        return ESP_FAIL;
+    }
+
+    for (int op = OP_KEYGEN; op < OP_COUNT; op++) {
+        const int runs = 6;
+        uint32_t cmin = UINT32_MAX, cmax = 0;
+        int64_t us_at_min = 0;
+        for (int r = 0; r < runs; r++) {
+            int64_t us;
+            const uint32_t c = timed_op(op, &us);
+            if (c < cmin) {
+                cmin = c;
+                us_at_min = us;
+            }
+            if (c > cmax) cmax = c;
+        }
+        ESP_LOGI(TAG_K, "%-14s %u..%u cycles over %d, %ld us", k_op_name[op], (unsigned)cmin,
+                 (unsigned)cmax, runs, (long)us_at_min);
+    }
+
+    for (int op = OP_EMPTY; op < OP_COUNT; op++) {
+        ESP_LOGI(TAG_K, "stack %-14s %u B", k_op_name[op], (unsigned)stack_of(op));
+    }
+
+    /* timing probe over ciphertexts, same dk (s_ct is valid for s_ss) */
+    uint32_t pmin = UINT32_MAX, pmax = 0, jitter = 0;
+    bool ok_probe = true;
+    for (int v = 0; v < 8; v++) {
+        if (v == 1) {
+            static const uint8_t m1[32] = { 0xff, 0x00, 0x5a };
+            (void)mlkem768_encaps(&s_ws, s_ct2, s_ss, s_ek, m1);
+        } else if (v != 0) {
+            memcpy(s_ct2, s_ct, sizeof(s_ct2));
+            for (int i = 0; i < MLKEM768_CT_LEN; i++) {
+                switch (v) {
+                case 2: s_ct2[i] ^= (uint8_t)(i == 0); break;
+                case 3: s_ct2[i] ^= (uint8_t)(i == MLKEM768_CT_LEN - 1 ? 0x80 : 0); break;
+                case 4: s_ct2[i] = (uint8_t)(s_ct2[i] + (i == 700)); break;
+                case 5: s_ct2[i] = 0x00; break;
+                case 6: s_ct2[i] = 0xff; break;
+                default: s_ct2[i] = (uint8_t)(i * 167 + 13); break;
+                }
+            }
+        } else {
+            memcpy(s_ct2, s_ct, sizeof(s_ct2));
+        }
+        uint32_t best = UINT32_MAX, worst = 0;
+        for (int r = 0; r < 3; r++) {
+            int64_t us;
+            const uint32_t c = timed_op(OP_DECAPS_BAD, &us);
+            if (c < best) best = c;
+            if (c > worst) worst = c;
+        }
+        if (v <= 1) {
+            ok_probe &= memcmp(s_ss, s_ss2, 32) == 0;   /* the two valid ones */
+        }
+        if (best < pmin) pmin = best;
+        if (best > pmax) pmax = best;
+        if (worst - best > jitter) jitter = worst - best;
+        ESP_LOGI(TAG_K, "decaps input %d: %u..%u cycles", v, (unsigned)best, (unsigned)worst);
+    }
+    ESP_LOGI(TAG_K, "decaps timing probe: per-input minimum %u..%u, spread %u cycles over 8 "
+             "ciphertexts; same-input jitter up to %u cycles%s",
+             (unsigned)pmin, (unsigned)pmax, (unsigned)(pmax - pmin), (unsigned)jitter,
+             ok_probe ? "" : " (a valid ciphertext MISMATCHED)");
+    ESP_LOGI(TAG_K, "done in %ld ms", (long)((esp_timer_get_time() - t_start) / 1000));
+    return ok_probe ? ESP_OK : ESP_FAIL;
+}
+
+#endif /* CONFIG_TINYLINK_BENCH_MLKEM */

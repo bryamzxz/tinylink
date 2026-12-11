@@ -254,6 +254,26 @@ menu "tinylink core"
             Build one image per configuration under test
             (tools/tls_bench/). Off by default; opt-in for perf work.
 
+    config TINYLINK_BENCH_MLKEM
+        bool "Run the ML-KEM-768 benchmark on boot"
+        default n
+        help
+            When y, bringup() calls tinylink_bench_mlkem() first thing
+            (after the TLS bench if that is on), before NVS and Wi-Fi:
+            the ACVP keygen KAT and Go's accumulated test (100 rounds of
+            keygen, encaps, decaps, implicit rejection), then CPU cycles
+            and µs per keygen, encaps and decaps (valid and invalid
+            ciphertext) with this core's interrupts masked during each
+            call, the stack depth of each call, and a decaps timing probe
+            over eight ciphertexts for the same key. Builds encaps into
+            the image (MLKEM768_WITH_ENCAPS). On Espressif QEMU add
+            tools/tls_bench/sdkconfig.qemu (DIO flash) and
+            CONFIG_ESP32_REV_MIN_0=y (QEMU reports chip revision 0, the
+            bootloader of this image wants 3.0), run with -icount
+            shift=0, and read the cycle counts as relative only (0.24
+            CCOUNT per instruction there). Off by default; opt-in for
+            perf work.
+
     config TINYLINK_BENCH_AEAD
         bool "Run ChaCha20-Poly1305 AEAD and X25519 micro-benchmarks on boot"
         default n

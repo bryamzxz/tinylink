@@ -85,6 +85,10 @@ static esp_err_t bringup(void)
      * opens the port resets the board, so it sees this from the start. */
     (void)tinylink_bench_tls();
 #endif
+#if CONFIG_TINYLINK_BENCH_MLKEM
+    /* ML-KEM-768: same reasons; masks interrupts for a few ms per call. */
+    (void)tinylink_bench_mlkem();
+#endif
 
     esp_err_t err = app_nvs_init();
     if (err != ESP_OK) {

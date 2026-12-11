@@ -145,6 +145,13 @@ if(CONFIG_TINYLINK_TLS_X25519_INTREE)
         "-Wl,--wrap=mbedtls_ecp_mul_restartable" "-u __wrap_mbedtls_ecp_mul_restartable")
 endif()
 
+# CONFIG_TINYLINK_BENCH_MLKEM times encaps too, which the firmware itself
+# does not use (crypto/mlkem768.h: only under MLKEM768_WITH_ENCAPS).
+if(CONFIG_TINYLINK_BENCH_MLKEM)
+    set_property(SOURCE "src/crypto/mlkem768.c" "src/tinylink_bench.c"
+        APPEND PROPERTY COMPILE_DEFINITIONS MLKEM768_WITH_ENCAPS)
+endif()
+
 # Build epoch for tl_time.c's clock floor (see tl_time.h). Evaluated at
 # configure time, so a reconfigure moves it; that is the intent — the
 # floor only has to be <= real time and >= the newest cert's notBefore

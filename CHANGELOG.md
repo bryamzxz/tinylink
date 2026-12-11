@@ -39,6 +39,17 @@ below says what ran on the host, in QEMU and on the sensor.
 
 <!-- 1.4.x entries: newest first -->
 
+#### 1.4.15 — bench: ML-KEM-768 on the chip (opt-in)
+
+- `CONFIG_TINYLINK_BENCH_MLKEM` (default n; log tag `bench-mlkem:`):
+  early in the bring-up it runs the key generation and decapsulation
+  known-answer tests on the chip, times both (and encapsulation) with
+  interrupts masked, reports the stack each call used, and the spread
+  of the decapsulation time over valid and invalid ciphertexts. The
+  default image does not contain it.
+- In QEMU: both KATs pass; keygen 187 255 and decaps 215 177 `CCOUNT`
+  ticks (relative), decapsulation spread 1 tick over 8 ciphertexts.
+
 #### 1.4.14 — ML-KEM: compression on unreduced inputs
 
 - `Compress_d` is periodic in x with period q, so it needs no reduced
