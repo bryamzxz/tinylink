@@ -24,7 +24,22 @@
 // shifts and masks; reduction and compression are multiply-highs, never a
 // division by q (the KyberSlash class); the FO comparison is an OR of
 // XORs and the key selection a mask. Only rejection sampling of A-hat from
-// the public rho branches on data.
+// the public rho branches on data. Checked on the object code: no
+// division instruction, and the same QEMU translation-block sequence for
+// decaps of valid, tampered and random ciphertexts under one key.
+//
+// Measured (Xtensa GCC 14.2 with the firmware's -O2 island flags; QEMU
+// instruction counts are relative, not chip cycles):
+//  - stack per call, Keccak included: static worst chain (-fstack-usage
+//    frames, tools/stack_worst.py --entry) keygen 672 B, decaps 704 B; with
+//    encaps compiled in (tests, bench) pke_encrypt is not inlined: decaps
+//    752 B, encaps 720 B. Deepest byte written below the caller's sp
+//    (repainted task stack): keygen 608, decaps 640 (688), encaps 656 B;
+//  - sizeof(mlkem768_ws_t) 2 384 B; code and tables reachable from keygen
+//    and decaps 8 257 B;
+//  - keygen 780 k, decaps 895 k, encaps 818 k instructions, of which
+//    keccak_f1600 (13.7 k per permutation, about 43 per call) is 75 % of
+//    keygen and 66 % of decaps.
 
 #include "mlkem768.h"
 
