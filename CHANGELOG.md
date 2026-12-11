@@ -39,6 +39,42 @@ below says what ran on the host, in QEMU and on the sensor.
 
 <!-- 1.4.x entries: newest first -->
 
+#### 1.4.6 — crypto: ML-KEM-768 key generation and decapsulation (FIPS 203)
+
+- `crypto/mlkem768.{c,h}`: `ML-KEM.KeyGen_internal` and
+  `Decaps_internal`, what an initiator of the hybrid handshake needs
+  (mbedTLS 3.6 has no ML-KEM). Original code from FIPS 203; tables
+  generated from ζ = 17 / BitRev7. Encapsulation is compiled only with
+  `MLKEM768_WITH_ENCAPS` (tests, QEMU, the bench), not into the image.
+- **Deterministic memory**: no heap, no VLA, no recursion. Everything
+  larger than a few words is in the caller's `mlkem768_ws_t`
+  (**2 384 B**): the matrix Â is never stored — each entry is sampled
+  out of the SHAKE128 rate and multiplied into the row as it comes;
+  decryption keeps one û at a time and reads ŝ from the key's encoding;
+  the re-encryption compares c′ with c byte by byte as it is produced
+  (c′ never exists). The workspace is zeroed at the end of every call.
+- **Constant time**: compression is a multiply-high by ⌈2³²/q⌉, never a
+  division by q (the KyberSlash class); the FO comparison is an OR of
+  XORs and the key selection a mask. The only data-dependent loop is
+  the rejection sampling of Â from the public ρ (3 SHAKE128 blocks per
+  entry with p = 0.9917, 4 with 0.0083, 5 with 2⁻¹⁰⁵).
+- Baseline, **Measured in Espressif QEMU** (`-icount shift=0`, single
+  core, interrupts masked, the firmware's `-Os` + `-O2` island flags;
+  instruction counts are relative, not chip time): Keccak-f[1600]
+  57 833; keygen 2.82 M; decaps 3.14 M, identical for valid, tampered
+  and random ciphertexts. Stack watermark keygen 404 B, decaps 424 B.
+  Flash reachable from keygen + decaps 5 699 B. The optimization steps
+  1.4.7–1.4.14 start from these.
+- Host: `test_mlkem768` (internals against independent definitions,
+  NIST ACVP keyGen × 25, encapsulation × 4, decapsulation 3 valid + 3
+  modified, the ek / dk key checks, Go's 10 000-round `TestAccumulated`
+  digest, rejection / out-of-range / alignment edges) and the optional
+  `test_mlkem768_openssl` (OpenSSL ≥ 3.5: the same keys from 300 seeds,
+  encapsulation both ways, tampered ciphertexts; skipped with a notice
+  otherwise). CI floor 2 840 → **2 860**, ASan + UBSan clean.
+  `tools/qemu_crypto` runs both suites as compiled LX6 code. The image
+  is unchanged (nothing calls it yet).
+
 #### 1.4.5 — crypto: Keccak-f[1600], SHA3-256/512, SHAKE128/256 in-tree
 
 - ML-KEM-768 (FIPS 203) runs on SHA3-256, SHA3-512, SHAKE128 and

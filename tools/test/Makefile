@@ -35,9 +35,9 @@ TARGETS := test_blake2s test_curve25519 test_x25519 test_mapresp \
            test_http1 test_ctrl_json test_ts2021 test_hpack test_h2_core test_tls_resume \
            test_addr test_wifi_hint test_wifi_psk test_pwr_diag test_tlm_sched test_tls_offer \
            test_tls_rtc test_ts2021_e2e test_derp_wlock test_bodystat test_warm \
-           test_keccak
+           test_keccak test_mlkem768
 
-all: $(TARGETS) $(H2_INTEROP)
+all: $(TARGETS) $(H2_INTEROP) $(MLKEM_OSSL)
 
 # /stats: RTC boot-counter record + worst-case JSON line. Header-only;
 # host_include/esp_err.h stands in for ESP-IDF's under tinylink.h.
@@ -134,6 +134,33 @@ test_curve25519: test_curve25519.c $(CRYPTO)/curve25519.c $(CRYPTO)/curve25519_f
 # gen_keccak_vectors.py), incremental absorb / squeeze at random splits.
 test_keccak: test_keccak.c keccak_kat.h $(CRYPTO)/keccak.c $(CRYPTO)/keccak.h $(CRYPTO)/secure_zero.h
 	$(CC) $(CFLAGS) -I$(CRYPTO) -o $@ test_keccak.c $(CRYPTO)/keccak.c
+
+# ML-KEM-768 (crypto/mlkem768.c, FIPS 203). Includes the .c to reach the
+# static arithmetic (compression exhaustively, Barrett / Montgomery, NTT vs
+# the FIPS 203 sums, ring products vs schoolbook, CBD, SampleNTT); NIST
+# ACVP keyGen / encapDecap / key checks (mlkem768_kat.h, regenerate with
+# gen_mlkem768_vectors.py); Go's TestAccumulated over 10 000 iterations;
+# rejection, out-of-range and alignment edge cases.
+test_mlkem768: test_mlkem768.c mlkem768_kat.h $(CRYPTO)/mlkem768.c $(CRYPTO)/mlkem768.h \
+               $(CRYPTO)/keccak.c $(CRYPTO)/keccak.h $(CRYPTO)/secure_zero.h
+	$(CC) $(CFLAGS) -I$(CRYPTO) -o $@ test_mlkem768.c $(CRYPTO)/keccak.c
+
+# Optional: ML-KEM-768 against the system OpenSSL's own FIPS 203 code,
+# live (same keys from the same seeds, encapsulation both ways, tampered
+# ciphertexts). Needs libcrypto >= 3.5 (pkg-config); else skipped with a
+# notice, like the nghttp2 interop. Not counted in CI's OK floor (the
+# runner's OpenSSL 3.0 has no ML-KEM).
+ifneq ($(shell pkg-config --atleast-version=3.5 libcrypto 2>/dev/null && echo y),)
+  OSSL_CFLAGS := $(shell pkg-config --cflags libcrypto)
+  OSSL_LIBS   := $(shell pkg-config --libs libcrypto)
+  MLKEM_OSSL  := test_mlkem768_openssl
+else
+  MLKEM_OSSL  :=
+endif
+test_mlkem768_openssl: test_mlkem768_openssl.c $(CRYPTO)/mlkem768.c $(CRYPTO)/mlkem768.h \
+                       $(CRYPTO)/keccak.c $(CRYPTO)/keccak.h
+	$(CC) $(CFLAGS) $(OSSL_CFLAGS) -DMLKEM768_WITH_ENCAPS -I$(CRYPTO) -o $@ test_mlkem768_openssl.c \
+	    $(CRYPTO)/mlkem768.c $(CRYPTO)/keccak.c $(OSSL_LIBS)
 
 # X25519 on the round-1.3.3 field (C6): RFC 7748 iterated vector, 4 000
 # cross-checks against curve25519-donna (ref/, the pre-1.3.3 X25519),
@@ -459,7 +486,7 @@ test_wg_transport: test_wg_transport.c \
 	    $(CRYPTO)/chacha20.c $(CRYPTO)/poly1305_donna.c \
 	    $(CRYPTO)/chacha20poly1305.c
 
-.PHONY: all test asan clean mbedtls-ref h2_interop.run $(addsuffix .run,$(TARGETS))
+.PHONY: all test asan clean mbedtls-ref h2_interop.run mlkem_openssl.run $(addsuffix .run,$(TARGETS))
 
 # ---- Optional: the pre-1.3.2 mbedTLS path as a reference ----------------
 # Not part of `make test` (CI has no ESP-IDF). Needs IDF_PATH (or
@@ -527,7 +554,8 @@ test: test_blake2s.run test_curve25519.run test_x25519.run test_mapresp.run \
       test_http1.run test_ctrl_json.run test_ts2021.run test_hpack.run test_h2_core.run \
       test_tls_resume.run test_addr.run test_wifi_hint.run test_wifi_psk.run test_pwr_diag.run \
       test_tlm_sched.run test_tls_offer.run test_tls_rtc.run test_ts2021_e2e.run \
-      test_derp_wlock.run test_bodystat.run test_warm.run test_keccak.run h2_interop.run
+      test_derp_wlock.run test_bodystat.run test_warm.run test_keccak.run test_mlkem768.run \
+      h2_interop.run mlkem_openssl.run
 
 test_tls_rtc.run: test_tls_rtc
 	$(RUNNER) ./test_tls_rtc
@@ -594,6 +622,17 @@ test_curve25519.run: test_curve25519
 
 test_keccak.run: test_keccak
 	$(RUNNER) ./test_keccak
+
+test_mlkem768.run: test_mlkem768
+	$(RUNNER) ./test_mlkem768
+
+ifneq ($(MLKEM_OSSL),)
+mlkem_openssl.run: test_mlkem768_openssl
+	$(RUNNER) ./test_mlkem768_openssl
+else
+mlkem_openssl.run:
+	@echo "mlkem768 openssl differential: skipped — no libcrypto >= 3.5 (pkg-config libcrypto)"
+endif
 
 test_x25519.run: test_x25519
 	$(RUNNER) ./test_x25519
@@ -686,5 +725,6 @@ test_retry_after.run: test_retry_after
 	$(RUNNER) ./test_retry_after
 
 clean:
-	rm -f $(TARGETS) test_aead_mbedtls test_noise_ik_mbedtls test_h2_interop test_h2_ref
+	rm -f $(TARGETS) test_aead_mbedtls test_noise_ik_mbedtls test_h2_interop test_h2_ref \
+	    test_mlkem768_openssl
 	rm -rf $(MBEDTLS_REF) $(NG_LIB_DIR)
