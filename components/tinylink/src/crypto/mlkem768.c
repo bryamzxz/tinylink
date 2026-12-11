@@ -127,15 +127,20 @@ static inline int32_t freeze(int32_t x)
     return t + ((t >> 31) & Q);
 }
 
-/* Compress_d(x) = round(2^d · x / q) mod 2^d for x in [0, q], d in {1, 4,
- * 10}: floor((x·2^d + 1664) / q) with the division done as a multiply-high
- * by ceil(2^32 / q) = 1290168 (exact for every x <= q and these d: checked
- * exhaustively in test_mlkem768.c; x = q gives 0, as x = 0 does). Never
- * `/ q`: a division's latency is operand-dependent (KyberSlash). */
-static inline uint32_t compress(uint32_t x, unsigned d)
+/* Compress_d(x mod q) = round(2^d · (x mod q) / q) mod 2^d, d in {1, 4,
+ * 10}: floor((x·2^d + 1664) / q) mod 2^d, the division done as a signed
+ * multiply-high by ceil(2^32 / q) = 1290168. The formula is periodic in x
+ * with period q (x + q adds exactly 2^d before the mod), so it needs no
+ * reduced input as long as the multiply-high is exact: for x in
+ * [-4160, 26632] (d = 1), [-3432, 26632] (d = 4), [-1249, 4578] (d = 10),
+ * found by exhaustive search and checked in test_mlkem768.c over [-q, 2q)
+ * and [-1249, 4578]. The callers' ranges are inside: [-q, q] (d = 1),
+ * [-2, q + 1667] (d = 4), [-2, q + 2] (d = 10). Never `/ q`: a division's
+ * latency is operand-dependent (KyberSlash). */
+static inline uint32_t compress(int32_t x, unsigned d)
 {
-    const uint32_t n = (x << d) + 1664;
-    return (uint32_t)(((uint64_t)n * 1290168u) >> 32) & ((1u << d) - 1);
+    const int32_t n = x * (1 << d) + 1664;
+    return (uint32_t)(((int64_t)n * 1290168) >> 32) & ((1u << d) - 1);
 }
 
 /* Decompress_d(y) = round(q · y / 2^d). */
@@ -416,12 +421,12 @@ static uint32_t pke_encrypt(mlkem768_ws_t *ws, uint8_t *out, const uint8_t *cmp,
             stream_mul_acc(&ws->xof, acc, rho, (uint8_t)i, (uint8_t)j, ws->poly[j]);
         }
         invntt(acc);   /* [0, 3q] -> [0, q] */
-        cbd2_add(acc, prf(&ws->xof, r, (uint8_t)(K + i)));
+        cbd2_add(acc, prf(&ws->xof, r, (uint8_t)(K + i)));   /* [-2, q + 2] */
         for (unsigned g = 0; g < MLKEM768_N / 4; g++) {
-            const uint32_t t0 = compress((uint32_t)red32(acc[4 * g + 0]), 10);
-            const uint32_t t1 = compress((uint32_t)red32(acc[4 * g + 1]), 10);
-            const uint32_t t2 = compress((uint32_t)red32(acc[4 * g + 2]), 10);
-            const uint32_t t3 = compress((uint32_t)red32(acc[4 * g + 3]), 10);
+            const uint32_t t0 = compress(acc[4 * g + 0], 10);
+            const uint32_t t1 = compress(acc[4 * g + 1], 10);
+            const uint32_t t2 = compress(acc[4 * g + 2], 10);
+            const uint32_t t3 = compress(acc[4 * g + 3], 10);
             const uint8_t b0 = (uint8_t)t0;
             const uint8_t b1 = (uint8_t)((t0 >> 8) | (t1 << 2));
             const uint8_t b2 = (uint8_t)((t1 >> 6) | (t2 << 4));
@@ -445,19 +450,22 @@ static uint32_t pke_encrypt(mlkem768_ws_t *ws, uint8_t *out, const uint8_t *cmp,
             basemul_acc_packed(acc, ek + POLY_BYTES * j, ws->poly[j]);
         }
         invntt(acc);
-        cbd2_add(acc, prf(&ws->xof, r, (uint8_t)(2 * K)));
-        for (unsigned i = 0; i < MLKEM768_N; i++) {
-            const int16_t mu = (int16_t)(-(int16_t)((m[i >> 3] >> (i & 7)) & 1) & 1665);
-            acc[i] = (int16_t)(acc[i] + mu);
-        }
-        for (unsigned i = 0; i < MLKEM768_N / 2; i++) {
-            const uint8_t b = (uint8_t)(compress((uint32_t)red32(acc[2 * i]), 4)
-                                        | (compress((uint32_t)red32(acc[2 * i + 1]), 4) << 4));
-            const size_t o = C1_BYTES + i;
-            if (out) {
-                out[o] = b;
-            } else {
-                diff |= (uint32_t)(b ^ cmp[o]);
+        cbd2_add(acc, prf(&ws->xof, r, (uint8_t)(2 * K)));   /* [-2, q + 2] */
+        /* + Decompress_1(m) (0 or 1665 per bit, masked), compressed to 4
+         * bits: one message byte -> 8 coefficients -> 4 bytes. */
+        for (unsigned k = 0; k < 32; k++) {
+            const uint32_t mb = m[k];
+            const int16_t *a = acc + 8 * k;
+            for (unsigned t = 0; t < 4; t++) {
+                const int32_t x0 = a[2 * t] + (int32_t)((0u - ((mb >> (2 * t)) & 1)) & 1665);
+                const int32_t x1 = a[2 * t + 1] + (int32_t)((0u - ((mb >> (2 * t + 1)) & 1)) & 1665);
+                const uint8_t b = (uint8_t)(compress(x0, 4) | (compress(x1, 4) << 4));
+                const size_t o = C1_BYTES + 4 * k + t;
+                if (out) {
+                    out[o] = b;
+                } else {
+                    diff |= (uint32_t)(b ^ cmp[o]);
+                }
             }
         }
     }
@@ -474,22 +482,30 @@ static void pke_decrypt(mlkem768_ws_t *ws, const uint8_t ct[MLKEM768_CT_LEN],
         /* u'_j = Decompress_10(ByteDecode_10(c1_j)), 5 bytes -> 4 coefficients */
         const uint8_t *c = ct + 320 * j;
         for (unsigned g = 0; g < MLKEM768_N / 4; g++) {
+            /* all five bytes first: a uint8_t load may alias u[], so GCC
+             * would reload the shared ones after each store */
             const uint8_t *p = c + 5 * g;
-            u[4 * g + 0] = decompress(((uint32_t)p[0] | ((uint32_t)p[1] << 8)) & 0x3ff, 10);
-            u[4 * g + 1] = decompress(((uint32_t)(p[1] >> 2) | ((uint32_t)p[2] << 6)) & 0x3ff, 10);
-            u[4 * g + 2] = decompress(((uint32_t)(p[2] >> 4) | ((uint32_t)p[3] << 4)) & 0x3ff, 10);
-            u[4 * g + 3] = decompress(((uint32_t)(p[3] >> 6) | ((uint32_t)p[4] << 2)) & 0x3ff, 10);
+            const uint32_t p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3], p4 = p[4];
+            u[4 * g + 0] = decompress((p0 | (p1 << 8)) & 0x3ff, 10);
+            u[4 * g + 1] = decompress(((p1 >> 2) | (p2 << 6)) & 0x3ff, 10);
+            u[4 * g + 2] = decompress(((p2 >> 4) | (p3 << 4)) & 0x3ff, 10);
+            u[4 * g + 3] = decompress((p3 >> 6) | (p4 << 2), 10);
         }
         ntt(u);   /* -> [0, q] */
         basemul_acc_packed(acc, dk_pke + POLY_BYTES * j, u);
     }
     invntt(acc);   /* [0, 3q] -> [0, q] */
-    /* w = v' - NTT^-1(...); m' = ByteEncode_1(Compress_1(w)) */
-    memset(ws->m, 0, sizeof(ws->m));
-    for (unsigned i = 0; i < MLKEM768_N; i++) {
-        const uint32_t nib = (ct[C1_BYTES + (i >> 1)] >> (4 * (i & 1))) & 0x0f;
-        const int32_t w = red32(decompress(nib, 4) - acc[i]);
-        ws->m[i >> 3] |= (uint8_t)(compress((uint32_t)w, 1) << (i & 7));
+    /* w = v' - NTT^-1(...) in [-q, q); m' = ByteEncode_1(Compress_1(w)),
+     * one message byte from 4 bytes of c2 (8 nibbles) at a time. */
+    for (unsigned k = 0; k < 32; k++) {
+        const uint8_t *v = ct + C1_BYTES + 4 * k;
+        const int16_t *a = acc + 8 * k;
+        uint32_t byte = 0;
+        for (unsigned t = 0; t < 8; t++) {
+            const uint32_t nib = ((uint32_t)v[t >> 1] >> (4 * (t & 1))) & 0x0f;
+            byte |= compress(decompress(nib, 4) - a[t], 1) << t;
+        }
+        ws->m[k] = (uint8_t)byte;
     }
 }
 

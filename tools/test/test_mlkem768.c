@@ -3,8 +3,9 @@
 //
 // ML-KEM-768 (crypto/mlkem768.c, FIPS 203). This file includes the .c, so
 // the static arithmetic is reachable:
-//  - internals against independent definitions: Compress_d / Decompress_d
-//    exhaustively for d = 1, 4, 10 (exact rationals), red32 / freeze /
+//  - internals against independent definitions: Compress_d (unreduced
+//    inputs, see mlkem768.c) / Decompress_d exhaustively for d = 1, 4, 10
+//    (exact rationals), red32 / freeze /
 //    mulmod over their whole input ranges, the NTT against the O(n^2) sums
 //    of FIPS 203 (4.8)-(4.9) and its inverse (also at its 4q bound), ring products
 //    through NTT ∘ basemul ∘ NTT^-1 against schoolbook multiplication mod
@@ -135,8 +136,12 @@ static void internal_tests(void)
     int bad = 0;
     for (unsigned d = 1; d <= 10; d++) {
         if (d != 1 && d != 4 && d != 10) continue;
-        for (uint32_t x = 0; x <= Q; x++) {   /* q too: red32's range is [0, q] */
-            const uint32_t want = (uint32_t)(((uint64_t)x * (2u << d) + Q) / (2 * Q)) & ((1u << d) - 1);
+        /* compress is periodic in x: unreduced inputs over the ranges its
+         * comment states, [-q, 2q) for d = 1, 4 and [-1249, 4578] for 10 */
+        const int32_t lo = d == 10 ? -1249 : -Q, hi = d == 10 ? 4578 : 2 * Q - 1;
+        for (int32_t x = lo; x <= hi; x++) {
+            const uint32_t xm = (uint32_t)(((x % Q) + Q) % Q);
+            const uint32_t want = (uint32_t)(((uint64_t)xm * (2u << d) + Q) / (2 * Q)) & ((1u << d) - 1);
             bad += compress(x, d) != want;
         }
         for (uint32_t y = 0; y < (1u << d); y++) {
@@ -144,7 +149,7 @@ static void internal_tests(void)
             bad += (uint32_t)decompress(y, d) != want;
         }
     }
-    report("Compress_d on [0, q] / Decompress_d exhaustive, d = 1, 4, 10, vs exact rounding", bad);
+    report("Compress_d on unreduced inputs ([-q, 2q), d = 10 [-1249, 4578]) / Decompress_d exhaustive, d = 1, 4, 10, vs exact rounding", bad);
 
 #ifdef ESP_PLATFORM
     const int32_t red_lim = 1 << 25;   /* above every value reduced; QEMU time */

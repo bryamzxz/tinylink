@@ -39,6 +39,30 @@ below says what ran on the host, in QEMU and on the sensor.
 
 <!-- 1.4.x entries: newest first -->
 
+#### 1.4.14 — ML-KEM: compression on unreduced inputs
+
+- `Compress_d` is periodic in x with period q, so it needs no reduced
+  input as long as the multiply-high is exact: the exact ranges were
+  found by exhaustive search and are checked in `test_mlkem768`; the
+  callers' ranges are inside. The message bits and v are packed byte by
+  byte.
+- **Measured (QEMU, relative):** decaps 906 663 → **895 483**; flash
+  8 401 → **8 257 B**.
+- **Where the primitive stands** (QEMU, relative, against the 1.4.6
+  baseline): keygen 2 816 383 → **780 025** instructions (3.61×),
+  decaps 3 136 317 → **895 483** (3.50×), identical for valid, tampered
+  and random ciphertexts (the same 18 073 translation blocks). Keccak
+  is 75 % of keygen and 66 % of decaps, about 43 permutations per call.
+  Stack per call, Keccak included — static worst chain keygen **672 B**,
+  decaps **704 B**; deepest byte written on a repainted stack 608 /
+  640 B. Workspace 2 384 B. Flash reachable from keygen + decaps
+  8 257 B (7 291 text, 966 rodata).
+- Measured and not taken: `-Os` for these files (−705 B, keygen +10.3 %,
+  decaps +12.4 %); forced unrolling of the serialization loops (decaps
+  893 017 for +596 B).
+- **Not measured yet: the chip.** Timings in µs, the flash cache and
+  IRAM effects need the sensor; the bench of 1.4.15 is for that.
+
 #### 1.4.13 — Keccak: absorb word by word
 
 - `keccak_absorb` XORs whole 32-bit words into the state from the first
