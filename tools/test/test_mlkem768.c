@@ -241,11 +241,16 @@ static void internal_tests(void)
     bad = 0;
     for (int t = 0; t < RANDOM_N; t++) {
         uint8_t buf[128];
+        uint32_t w[32];
         rnd_bytes(buf, sizeof(buf));
         if (t == 0) memset(buf, 0xff, sizeof(buf));
-        cbd2(f, buf, 0);
+        if (t == 1) memset(buf, 0x00, sizeof(buf));
+        if (t == 2) memset(buf, 0x33, sizeof(buf));   /* every coefficient +2 */
+        if (t == 3) memset(buf, 0xcc, sizeof(buf));   /* every coefficient -2 */
+        memcpy(w, buf, sizeof(w));   /* the state's word view (little-endian) */
+        cbd2(f, w);
         memcpy(g, f, sizeof(g));
-        cbd2(g, buf, 1);
+        cbd2_add(g, w);
         for (int i = 0; i < 256; i++) {
             int x = 0, y = 0;
             for (int j = 0; j < 2; j++) {

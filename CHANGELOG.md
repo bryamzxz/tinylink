@@ -39,6 +39,18 @@ below says what ran on the host, in QEMU and on the sensor.
 
 <!-- 1.4.x entries: newest first -->
 
+#### 1.4.10 — ML-KEM: CBD₂ from the sponge's words
+
+- `SamplePolyCBD_2` took 14 instructions per coefficient (bytes
+  re-assembled into words, two variable shifts through `SAR` each). The
+  PRF output is now read as the Keccak state's aligned words, the eight
+  x − y of a word are formed at once with a +4 bias per nibble (no
+  borrow crosses a nibble) and each coefficient is one constant `extui`
+  minus 4. Constant time as before.
+- **Measured (QEMU, relative):** CBD₂ 4 304 → 1 233 instructions;
+  keygen 855 763 → 837 325; decaps 1 028 375 → 1 010 054; stack
+  unchanged; flash 6 738 → 6 962 B.
+
 #### 1.4.9 — ML-KEM arithmetic on `MULSH`, plain residues
 
 - The baseline's Montgomery multiplication compiled to the MAC16 unit

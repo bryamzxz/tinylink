@@ -278,34 +278,48 @@ static void stream_mul_acc(keccak_ctx_t *xof, int16_t acc[MLKEM768_N],
 /* ---- sampling and encodings -------------------------------------------- */
 
 /* PRF_2(key, n) = SHAKE256(key || n, 128) (§4.1): returned in place, the
- * first 128 bytes of the rate. */
-static const uint8_t *prf(keccak_ctx_t *xof, const uint8_t key[32], uint8_t n)
+ * first 128 bytes of the rate, as the state's aligned little-endian words
+ * (byte 4i + k of the output is bits 8k..8k+7 of word i). */
+static const uint32_t *prf(keccak_ctx_t *xof, const uint8_t key[32], uint8_t n)
 {
     shake256_init(xof);
     keccak_absorb(xof, key, 32);
     keccak_absorb(xof, &n, 1);
     shake_finalize(xof);
-    return xof->s.b;
+    return xof->s.w;
 }
 
-static inline uint32_t load32_le(const uint8_t *p)
+/* SamplePolyCBD_2 (Algorithm 8, eta = 2): coefficient i is (b[4i] +
+ * b[4i+1]) - (b[4i+2] + b[4i+3]), i.e. per nibble of the bit string
+ * x - y with x, y the sums of its two low / two high bits. All eight of a
+ * word at once: d holds the 2-bit sums, e = (x + 4 - y) per nibble (in
+ * [1, 7], so no borrow crosses a nibble), and each coefficient is one
+ * constant `extui` minus 4. ADD = 0: r = f, 1: r += f (e1 / e2 straight
+ * into the accumulator). Was 14 instructions per coefficient with two
+ * SAR shifts by 4j; constant shifts need none. */
+#define CBD2_BODY(ADD) do {                                                   \
+        for (unsigned i = 0; i < MLKEM768_N / 8; i++) {                       \
+            const uint32_t t = w[i];                                          \
+            const uint32_t d = (t & 0x55555555u) + ((t >> 1) & 0x55555555u);  \
+            const uint32_t e = (d & 0x33333333u) + 0x44444444u                \
+                               - ((d >> 2) & 0x33333333u);                    \
+            int16_t *o = r + 8 * i;                                           \
+            _Pragma("GCC unroll 8")                                           \
+            for (unsigned j = 0; j < 8; j++) {                                \
+                const int16_t c = (int16_t)(((e >> (4 * j)) & 15) - 4);       \
+                o[j] = (int16_t)((ADD) ? o[j] + c : c);                       \
+            }                                                                 \
+        }                                                                     \
+    } while (0)
+
+static void cbd2(int16_t r[MLKEM768_N], const uint32_t w[32])
 {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+    CBD2_BODY(0);
 }
 
-/* SamplePolyCBD_2 (Algorithm 8, eta = 2): coefficient i is
- * (b[4i] + b[4i+1]) - (b[4i+2] + b[4i+3]). add = 0: r = f, else r += f. */
-static void cbd2(int16_t r[MLKEM768_N], const uint8_t buf[128], int add)
+static void cbd2_add(int16_t r[MLKEM768_N], const uint32_t w[32])
 {
-    for (unsigned i = 0; i < MLKEM768_N / 8; i++) {
-        const uint32_t t = load32_le(buf + 4 * i);
-        const uint32_t d = (t & 0x55555555u) + ((t >> 1) & 0x55555555u);
-        for (unsigned j = 0; j < 8; j++) {
-            const int16_t a = (int16_t)((d >> (4 * j)) & 3);
-            const int16_t b = (int16_t)((d >> (4 * j + 2)) & 3);
-            r[8 * i + j] = (int16_t)((add ? r[8 * i + j] : 0) + a - b);
-        }
-    }
+    CBD2_BODY(1);
 }
 
 /* ByteEncode12 of a polynomial in [0, q). */
@@ -341,7 +355,7 @@ static uint32_t pke_encrypt(mlkem768_ws_t *ws, uint8_t *out, const uint8_t *cmp,
 
     /* y-hat = NTT(y), y_j = CBD_2(PRF(r, j)) */
     for (unsigned j = 0; j < K; j++) {
-        cbd2(ws->poly[j], prf(&ws->xof, r, (uint8_t)j), 0);
+        cbd2(ws->poly[j], prf(&ws->xof, r, (uint8_t)j));
         ntt(ws->poly[j]);   /* -> [0, q] */
     }
 
@@ -354,7 +368,7 @@ static uint32_t pke_encrypt(mlkem768_ws_t *ws, uint8_t *out, const uint8_t *cmp,
             stream_mul_acc(&ws->xof, acc, rho, (uint8_t)i, (uint8_t)j, ws->poly[j]);
         }
         invntt(acc);   /* [0, 3q] -> [0, q] */
-        cbd2(acc, prf(&ws->xof, r, (uint8_t)(K + i)), 1);
+        cbd2_add(acc, prf(&ws->xof, r, (uint8_t)(K + i)));
         for (unsigned g = 0; g < MLKEM768_N / 4; g++) {
             const uint32_t t0 = compress((uint32_t)red32(acc[4 * g + 0]), 10);
             const uint32_t t1 = compress((uint32_t)red32(acc[4 * g + 1]), 10);
@@ -383,7 +397,7 @@ static uint32_t pke_encrypt(mlkem768_ws_t *ws, uint8_t *out, const uint8_t *cmp,
             basemul_acc_packed(acc, ek + POLY_BYTES * j, ws->poly[j]);
         }
         invntt(acc);
-        cbd2(acc, prf(&ws->xof, r, (uint8_t)(2 * K)), 1);
+        cbd2_add(acc, prf(&ws->xof, r, (uint8_t)(2 * K)));
         for (unsigned i = 0; i < MLKEM768_N; i++) {
             const int16_t mu = (int16_t)(-(int16_t)((m[i >> 3] >> (i & 7)) & 1) & 1665);
             acc[i] = (int16_t)(acc[i] + mu);
@@ -449,7 +463,7 @@ void mlkem768_keygen(mlkem768_ws_t *ws, uint8_t ek[MLKEM768_EK_LEN],
     /* s-hat_i = NTT(CBD_2(PRF(sigma, i))), kept for the matrix product and
      * written to dk_pke. */
     for (unsigned i = 0; i < K; i++) {
-        cbd2(ws->poly[i], prf(&ws->xof, sigma, (uint8_t)i), 0);
+        cbd2(ws->poly[i], prf(&ws->xof, sigma, (uint8_t)i));
         ntt(ws->poly[i]);
         poly_canonical(ws->poly[i]);   /* [0, q] -> [0, q) */
         poly_tobytes(dk + DK_PKE_OFF + POLY_BYTES * i, ws->poly[i]);
@@ -460,7 +474,7 @@ void mlkem768_keygen(mlkem768_ws_t *ws, uint8_t ek[MLKEM768_EK_LEN],
      * [0, q] each. */
     for (unsigned i = 0; i < K; i++) {
         int16_t *acc = ws->acc;
-        cbd2(acc, prf(&ws->xof, sigma, (uint8_t)(K + i)), 0);
+        cbd2(acc, prf(&ws->xof, sigma, (uint8_t)(K + i)));
         ntt(acc);
         for (unsigned j = 0; j < K; j++) {
             stream_mul_acc(&ws->xof, acc, rho, (uint8_t)j, (uint8_t)i, ws->poly[j]);
