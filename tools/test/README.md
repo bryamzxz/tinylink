@@ -40,6 +40,7 @@ test` prints a skip notice and runs everything else (53 fewer OK lines).
 | `test_blake2s`           | `crypto/blake2s.c`                                    | RFC 7693 §A + KATs |
 | `test_curve25519`        | `crypto/curve25519.c`, `curve25519_fiat32.c`          | RFC 7748 §5.2, §6.1 |
 | `test_x25519`            | `curve25519_fiat32.c` field ops at their bounds + X25519 (C fallback on the host; the asm runs in `tools/qemu_crypto`) | RFC 7748 iterated 1 / 1 000 (1 000 000 with `X25519_MILLION=1`), 4 000 pairs vs donna (`ref/`), `__int128` mod-p oracle |
+| `test_keccak`            | `crypto/keccak.c` Keccak-f[1600] + sponge: SHA3-256, SHA3-512, SHAKE128, SHAKE256, one-shot and incremental (byte-at-a-time and random absorb / squeeze splits), copied contexts | NIST CAVP SHA-3 byte vectors (ShortMsg around the rates, LongMsg, SHAKE VariableOut, Monte Carlo checkpoints 0–1), hashlib at rate±1 / 2·rate±1 / 3·rate+7 (`keccak_kat.h`, `gen_keccak_vectors.py`) |
 | `test_chacha20`          | `crypto/chacha20.c` fused + keystream paths, all 16 alignments, in place | RFC 8439 §2.3.2, A.1 #1–5, A.2 #1–3, HChaCha20, 5 000 trials vs 1.3.2 (`ref/chacha20_132.c`) |
 | `test_poly1305`          | `crypto/poly1305_donna.c`                             | RFC 8439 §2.5.2 + A.3 #1–#11 |
 | `test_chacha20poly1305`  | AEAD glue (`chacha20poly1305.c`)                      | RFC 8439 §2.8.2 (114 B: exercises the tail path) + A.5 |

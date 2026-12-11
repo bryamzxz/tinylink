@@ -39,6 +39,23 @@ below says what ran on the host, in QEMU and on the sensor.
 
 <!-- 1.4.x entries: newest first -->
 
+#### 1.4.5 — crypto: Keccak-f[1600], SHA3-256/512, SHAKE128/256 in-tree
+
+- ML-KEM-768 (FIPS 203) runs on SHA3-256, SHA3-512, SHAKE128 and
+  SHAKE256. SHA-3 is compiled out of the IDF's mbedTLS and stays out,
+  and the ESP32's SHA accelerator has none, so the sponge is written
+  from FIPS 202 in `crypto/keccak.{c,h}`: constants derived with the
+  specification's own `rc(t)` LFSR and rho walk, one-shot functions and
+  an incremental absorb / finalize / squeeze API whose 200-byte state is
+  the FIPS 202 state string (the ML-KEM sampler reads the rate in
+  place). This is the lean baseline — 64-bit lanes, a loop per step;
+  the LX6 permutation is 1.4.7.
+- Host: `test_keccak` (NIST CAVP ShortMsg around each rate, LongMsg,
+  SHAKE VariableOut, the first Monte Carlo checkpoints, `hashlib`
+  vectors at rate ± 1, everything again through the incremental API at
+  byte and random splits); CI floor 2 826 → **2 840**, ASan + UBSan
+  clean. Nothing calls it yet: the firmware image is unchanged.
+
 #### 1.4.4 — MapResponse parser: `jsmn_skip` inline again
 
 - With the `CapMap` scan calling it too, `-O2` outlined the one-line

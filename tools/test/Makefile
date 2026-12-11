@@ -34,7 +34,8 @@ TARGETS := test_blake2s test_curve25519 test_x25519 test_mapresp \
            test_tai64n test_nacl_box test_tsmp test_tl_date test_stats test_noise_ik \
            test_http1 test_ctrl_json test_ts2021 test_hpack test_h2_core test_tls_resume \
            test_addr test_wifi_hint test_wifi_psk test_pwr_diag test_tlm_sched test_tls_offer \
-           test_tls_rtc test_ts2021_e2e test_derp_wlock test_bodystat test_warm
+           test_tls_rtc test_ts2021_e2e test_derp_wlock test_bodystat test_warm \
+           test_keccak
 
 all: $(TARGETS) $(H2_INTEROP)
 
@@ -126,6 +127,13 @@ test_blake2s: test_blake2s.c $(CRYPTO)/blake2s.c $(CRYPTO)/blake2s.h
 
 test_curve25519: test_curve25519.c $(CRYPTO)/curve25519.c $(CRYPTO)/curve25519_fiat32.c $(CRYPTO)/curve25519.h
 	$(CC) $(CFLAGS) -I$(CRYPTO) -o $@ test_curve25519.c $(CRYPTO)/curve25519.c $(CRYPTO)/curve25519_fiat32.c
+
+# FIPS 202 (crypto/keccak.c: SHA3-256 / SHA3-512 / SHAKE128 / SHAKE256,
+# the hashes and XOFs under ML-KEM-768): NIST CAVP byte vectors, Monte
+# Carlo and hashlib rate-boundary vectors (keccak_kat.h, regenerate with
+# gen_keccak_vectors.py), incremental absorb / squeeze at random splits.
+test_keccak: test_keccak.c keccak_kat.h $(CRYPTO)/keccak.c $(CRYPTO)/keccak.h $(CRYPTO)/secure_zero.h
+	$(CC) $(CFLAGS) -I$(CRYPTO) -o $@ test_keccak.c $(CRYPTO)/keccak.c
 
 # X25519 on the round-1.3.3 field (C6): RFC 7748 iterated vector, 4 000
 # cross-checks against curve25519-donna (ref/, the pre-1.3.3 X25519),
@@ -519,7 +527,7 @@ test: test_blake2s.run test_curve25519.run test_x25519.run test_mapresp.run \
       test_http1.run test_ctrl_json.run test_ts2021.run test_hpack.run test_h2_core.run \
       test_tls_resume.run test_addr.run test_wifi_hint.run test_wifi_psk.run test_pwr_diag.run \
       test_tlm_sched.run test_tls_offer.run test_tls_rtc.run test_ts2021_e2e.run \
-      test_derp_wlock.run test_bodystat.run test_warm.run h2_interop.run
+      test_derp_wlock.run test_bodystat.run test_warm.run test_keccak.run h2_interop.run
 
 test_tls_rtc.run: test_tls_rtc
 	$(RUNNER) ./test_tls_rtc
@@ -583,6 +591,9 @@ test_blake2s.run: test_blake2s
 
 test_curve25519.run: test_curve25519
 	$(RUNNER) ./test_curve25519
+
+test_keccak.run: test_keccak
+	$(RUNNER) ./test_keccak
 
 test_x25519.run: test_x25519
 	$(RUNNER) ./test_x25519
