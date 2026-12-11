@@ -226,6 +226,38 @@ void keccak_init(keccak_ctx_t *c, uint32_t rate)
     c->pos = 0;
 }
 
+/* state bytes [pos, pos + n) ^= in[0, n), n <= rate - pos. Whole words
+ * from the first word boundary of the state on: one l32i per word when the
+ * input is word aligned there, four l8ui otherwise (__builtin_memcpy folds
+ * to either, as in chacha20.c). The test reads the pointer, not the data. */
+static void xor_in(keccak_state_t *s, uint32_t pos, const uint8_t *in, size_t n)
+{
+    for (; n > 0 && (pos & 3) != 0; n--) {
+        s->b[pos++] ^= *in++;
+    }
+    uint32_t *w = &s->w[pos / 4];
+    const size_t nw = n / 4;
+    if (((uintptr_t)in & 3) == 0) {
+        const uint8_t *a = __builtin_assume_aligned(in, 4);
+        for (size_t i = 0; i < nw; i++) {
+            uint32_t v;
+            __builtin_memcpy(&v, a + 4 * i, 4);
+            w[i] ^= v;
+        }
+    } else {
+        for (size_t i = 0; i < nw; i++) {
+            uint32_t v;
+            __builtin_memcpy(&v, in + 4 * i, 4);
+            w[i] ^= v;
+        }
+    }
+    pos += 4 * (uint32_t)nw;
+    in += 4 * nw;
+    for (n &= 3; n > 0; n--) {
+        s->b[pos++] ^= *in++;
+    }
+}
+
 void keccak_absorb(keccak_ctx_t *c, const uint8_t *in, size_t len)
 {
     while (len > 0) {
@@ -233,9 +265,7 @@ void keccak_absorb(keccak_ctx_t *c, const uint8_t *in, size_t len)
         if (n > len) {
             n = len;
         }
-        for (size_t i = 0; i < n; i++) {
-            c->s.b[c->pos + i] ^= in[i];
-        }
+        xor_in(&c->s, c->pos, in, n);
         c->pos += (uint32_t)n;
         in += n;
         len -= n;

@@ -39,6 +39,14 @@ below says what ran on the host, in QEMU and on the sensor.
 
 <!-- 1.4.x entries: newest first -->
 
+#### 1.4.13 — Keccak: absorb word by word
+
+- `keccak_absorb` XORs whole 32-bit words into the state from the first
+  word boundary on (bytes before and after it as before).
+- **Measured (QEMU, relative):** keygen 786 700 → 780 025; decaps
+  913 271 → 906 663; flash 8 208 → 8 401 B. `test_keccak` gains the
+  absorb at every alignment and split; CI floor **2 862**.
+
 #### 1.4.12 — ML-KEM: NTT and inverse NTT two layers per pass
 
 - Two layers are merged into one pass over quads (j, j+L, j+2L, j+3L)

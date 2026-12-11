@@ -13,7 +13,9 @@
 //    and random absorb / squeeze splits, and random messages split at
 //    random against the one-shot functions;
 //  - a context copied mid-stream continues identically (no pointers in
-//    it), absorbing 0 bytes is a no-op.
+//    it), absorbing 0 bytes is a no-op;
+//  - every input alignment against every state offset mod 4: the word
+//    paths of the absorb (aligned / unaligned input) against its byte path.
 // The same file runs on the ESP32 in tools/qemu_crypto (main renamed).
 
 #include <stdint.h>
@@ -239,11 +241,49 @@ static void random_split_tests(void)
     report("context copied mid-absorb continues identically, 50 trials", bad);
 }
 
+/* keccak_absorb XORs whole words from the state's first word boundary,
+ * with one load per word when the input is aligned there and byte loads
+ * otherwise: absorb a prefix of 0..3 bytes (state offset), then the rest
+ * from a copy at input offset 0..3, for lengths around one and two rates;
+ * the reference is the same message absorbed one byte at a time. */
+static void alignment_tests(void)
+{
+    static uint8_t msg[MAXBUF], a1[MAXBUF], a2[MAXBUF];
+    static _Alignas(4) uint8_t buf[MAXBUF + 4];
+    int bad = 0, cases = 0;
+    for (unsigned ai = 0; ai < 4; ai++) {
+        const enum kat_alg a = (enum kat_alg)ai;
+        const size_t rate = alg_rate(a), ol = a == KAT_SHA3_256 ? 32 : 64;
+        for (size_t ml = 0; ml <= 2 * rate + 9; ml += ml < 12 || (ml + 8) % rate < 16 ? 1 : 5) {
+            for (size_t i = 0; i < ml; i++) msg[i] = (uint8_t)rnd();
+            incremental(a, a2, ol, msg, ml, 1);
+            for (size_t so = 0; so < 4 && so <= ml; so++) {
+                for (size_t ia = 0; ia < 4; ia++) {
+                    memcpy(buf + ia, msg + so, ml - so);
+                    keccak_ctx_t c;
+                    keccak_init(&c, alg_rate(a));
+                    keccak_absorb(&c, msg, so);
+                    keccak_absorb(&c, buf + ia, ml - so);
+                    keccak_finalize(&c, alg_ds(a));
+                    keccak_squeeze(&c, a1, ol);
+                    bad += memcmp(a1, a2, ol) != 0;
+                    cases++;
+                }
+            }
+        }
+    }
+    char name[112];
+    snprintf(name, sizeof(name), "absorb: input alignment x state offset mod 4 vs byte at a time, %d cases",
+             cases);
+    report(name, bad);
+}
+
 int main(void)
 {
     kat_tests();
     monte_tests();
     random_split_tests();
+    alignment_tests();
     if (fails == 0) {
         printf("\nALL OK\n");
         return 0;
