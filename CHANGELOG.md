@@ -39,6 +39,26 @@ below says what ran on the host, in QEMU and on the sensor.
 
 <!-- 1.4.x entries: newest first -->
 
+#### 1.4.7 — Keccak-f[1600] on 32-bit halves with `SRC` rotates
+
+- Keccak was ~83 % of ML-KEM-768 on the baseline. The permutation now
+  works on the 32-bit halves of each lane in the FIPS 202 byte order (no
+  conversion at absorb / squeeze), one round per iteration between two
+  buffers. A 64-bit rotate is one asm statement, `ssai; src; src` — the
+  Xtensa funnel shift (GCC's own: `ssai, src, ssai, src, mov`); χ is
+  written per output plane as soon as its inputs exist. A barrier at
+  the loop head and `no-schedule-insns` keep GCC inside the 14 windowed
+  registers. C fallback on the host.
+- **Measured (QEMU, relative):** Keccak-f[1600] 57 833 → **14 121**
+  instructions (−75.6 %); keygen 2 816 383 → 936 808; decaps
+  3 136 317 → 1 213 033; stack 404 / 424 → 452 / 472 B; flash 5 699 →
+  6 783 B.
+- Measured and not taken: column parities as a 10-trip `loop` (14 842 /
+  −228 B), two rounds per iteration (14 817 / +1.2 KiB). Bit
+  interleaving not used (Est.: 4 instructions per lane rotate instead
+  of 3 on this core, plus a conversion on every absorbed and squeezed
+  lane).
+
 #### 1.4.6 — crypto: ML-KEM-768 key generation and decapsulation (FIPS 203)
 
 - `crypto/mlkem768.{c,h}`: `ML-KEM.KeyGen_internal` and

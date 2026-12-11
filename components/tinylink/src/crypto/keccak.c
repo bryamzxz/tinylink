@@ -18,78 +18,167 @@
 #error "keccak.c: the byte view of keccak_state_t assumes a little-endian target"
 #endif
 
-/* RC[ir], FIPS 202 §3.2.5 (Algorithm 6), ir = 0..23. */
-static const uint64_t keccak_rc[24] = {
-    0x0000000000000001ULL, 0x0000000000008082ULL,
-    0x800000000000808aULL, 0x8000000080008000ULL,
-    0x000000000000808bULL, 0x0000000080000001ULL,
-    0x8000000080008081ULL, 0x8000000000008009ULL,
-    0x000000000000008aULL, 0x0000000000000088ULL,
-    0x0000000080008009ULL, 0x000000008000000aULL,
-    0x000000008000808bULL, 0x800000000000008bULL,
-    0x8000000000008089ULL, 0x8000000000008003ULL,
-    0x8000000000008002ULL, 0x8000000000000080ULL,
-    0x000000000000800aULL, 0x800000008000000aULL,
-    0x8000000080008081ULL, 0x8000000000008080ULL,
-    0x0000000080000001ULL, 0x8000000080008008ULL,
+
+/* ---- Keccak-f[1600] on the LX6 -------------------------------------------
+ *
+ * Lanes stay in the FIPS 202 byte order (lane L is the little-endian u64
+ * at bytes 8L, i.e. 32-bit words 2L = low half and 2L + 1 = high half),
+ * so the sponge reads and writes the state in place and there is no
+ * conversion at absorb / squeeze.
+ *
+ * Rotations. Xtensa has no rotate instruction; the funnel shift
+ * `src ar, as, at` = ((as:at) >> SAR)[31:0] (ISA RM, SRC) does a 64-bit
+ * rotate of a (lo, hi) pair as one `ssai` and two `src`: for n < 32,
+ * SAR = 32 - n, hi' = src(hi, lo), lo' = src(lo, hi); for n > 32 the same
+ * with the halves swapped and SAR = 64 - n. Bit interleaving (the usual
+ * 32-bit trick, made for cores whose ALU rotates a 32-bit word for free)
+ * would cost 2 instructions per half here, i.e. 4 per lane instead of 3,
+ * plus the even/odd conversion on every absorbed and squeezed word, so it
+ * is not used. The three instructions are one asm statement that sets
+ * SAR itself: GCC never assumes SAR survives between instructions (its
+ * own shift patterns set it in the same instruction pattern), so the
+ * statement needs no ordering against anything and GCC schedules it
+ * freely. GCC's own code for the same rotate is two `ssai`, two `src`
+ * and a `mov`.
+ *
+ * Structure: theta's column parities into c[], D = C[x-1] ^ rol(C[x+1], 1)
+ * into d[], then rho, pi, chi and iota one output plane at a time: the
+ * five source lanes of the plane (the pi map below) are loaded, XORed
+ * with their D and rotated, and the plane's chi is written to the other
+ * buffer as soon as its three inputs exist (at most four B lanes live).
+ * One round per loop iteration, src -> dst, then the two pointers swap;
+ * the column parities are unrolled. Measured (Xtensa GCC 14.2 -O2, QEMU
+ * instruction counts, per permutation): 14 121 instructions, 1 688 B of
+ * code; with the parities as a 10-trip `loop` 14 842 / 1 460 B; two
+ * rounds per iteration (every index constant, looped parities) 14 817 /
+ * 2 912 B — 25 instructions for 1.4 KiB, not taken.
+ * chi is written as x ^ ((y | z) ^ y) = x ^ (~y & z): Xtensa has no
+ * and-not, and this form needs no all-ones register. */
+
+#if defined(__XTENSA__)
+#define ROL64(olo, ohi, lo, hi, n) do {                                       \
+        if ((n) < 32) {                                                       \
+            __asm__("ssai %4\n\tsrc %0, %2, %3\n\tsrc %1, %3, %2"            \
+                    : "=&a"(olo), "=a"(ohi) : "a"(lo), "a"(hi), "i"(32 - (n) % 32)); \
+        } else {                                                              \
+            __asm__("ssai %4\n\tsrc %0, %3, %2\n\tsrc %1, %2, %3"            \
+                    : "=&a"(olo), "=a"(ohi) : "a"(lo), "a"(hi), "i"((64 - (n)) % 32)); \
+        }                                                                     \
+    } while (0)
+#else
+#define ROL64(olo, ohi, lo, hi, n) do {                                       \
+        const uint64_t _v = ((uint64_t)(hi) << 32) | (lo);                    \
+        const uint64_t _r = (_v << ((n) & 63)) | (_v >> ((64 - (n)) & 63)); \
+        olo = (uint32_t)_r;                                                   \
+        ohi = (uint32_t)(_r >> 32);                                           \
+    } while (0)
+#endif
+
+/* B lane: source lane s of S, XORed with D[s mod 5], rotated by rho[s]. */
+#define LANE(bl, bh, S, s, r) do {                                            \
+        const uint32_t _l = (S)[2 * (s)] ^ d[2 * ((s) % 5)];                  \
+        const uint32_t _h = (S)[2 * (s) + 1] ^ d[2 * ((s) % 5) + 1];         \
+        if ((r) == 0) {                                                       \
+            bl = _l;                                                          \
+            bh = _h;                                                          \
+        } else {                                                              \
+            ROL64(bl, bh, _l, _h, (r));                                       \
+        }                                                                     \
+    } while (0)
+
+#define CHI(x, y, z) ((x) ^ (((y) | (z)) ^ (y)))
+
+/* Output plane Y of T from the five source lanes (s_X, rho[s_X]),
+ * X = 0..4: s_X = (X + 3Y) mod 5 + 5X (FIPS 202 §3.2.3). */
+#define PLANE(S, T, Y, s0, r0, s1, r1, s2, r2, s3, r3, s4, r4, ilo, ihi) do { \
+        uint32_t b0l, b0h, b1l, b1h, b2l, b2h, b3l, b3h, b4l, b4h;            \
+        LANE(b0l, b0h, S, s0, r0);                                            \
+        LANE(b1l, b1h, S, s1, r1);                                            \
+        LANE(b2l, b2h, S, s2, r2);                                            \
+        (T)[10 * (Y) + 0] = CHI(b0l, b1l, b2l) ^ (ilo);                       \
+        (T)[10 * (Y) + 1] = CHI(b0h, b1h, b2h) ^ (ihi);                       \
+        LANE(b3l, b3h, S, s3, r3);                                            \
+        (T)[10 * (Y) + 2] = CHI(b1l, b2l, b3l);                               \
+        (T)[10 * (Y) + 3] = CHI(b1h, b2h, b3h);                               \
+        LANE(b4l, b4h, S, s4, r4);                                            \
+        (T)[10 * (Y) + 4] = CHI(b2l, b3l, b4l);                               \
+        (T)[10 * (Y) + 5] = CHI(b2h, b3h, b4h);                               \
+        (T)[10 * (Y) + 6] = CHI(b3l, b4l, b0l);                               \
+        (T)[10 * (Y) + 7] = CHI(b3h, b4h, b0h);                               \
+        (T)[10 * (Y) + 8] = CHI(b4l, b0l, b1l);                               \
+        (T)[10 * (Y) + 9] = CHI(b4h, b0h, b1h);                               \
+    } while (0)
+
+/* D[x] = C[x-1] ^ rol(C[x+1], 1), from c[] into d[]. */
+#define THETA_D(x) do {                                                       \
+        uint32_t _rl, _rh;                                                    \
+        ROL64(_rl, _rh, c[2 * (((x) + 1) % 5)], c[2 * (((x) + 1) % 5) + 1], 1); \
+        d[2 * (x)] = c[2 * (((x) + 4) % 5)] ^ _rl;                            \
+        d[2 * (x) + 1] = c[2 * (((x) + 4) % 5) + 1] ^ _rh;                    \
+    } while (0)
+
+#define COL(S, w) ((S)[w] ^ (S)[(w) + 10] ^ (S)[(w) + 20] ^ (S)[(w) + 30] ^ (S)[(w) + 40])
+
+/* One round S -> T with round constant (ilo, ihi); rho offsets are FIPS
+ * 202 Table 2, the pi map the sources listed per plane. */
+#define ROUND(S, T, ilo, ihi) do {                                            \
+        _Pragma("GCC unroll 10")                                              \
+        for (int _w = 0; _w < 10; _w++) {                                     \
+            c[_w] = COL(S, _w);                                               \
+        }                                                                     \
+        THETA_D(0); THETA_D(1); THETA_D(2); THETA_D(3); THETA_D(4);           \
+        PLANE(S, T, 0,  0,  0,  6, 44, 12, 43, 18, 21, 24, 14, ilo, ihi);    \
+        PLANE(S, T, 1,  3, 28,  9, 20, 10,  3, 16, 45, 22, 61, 0, 0);        \
+        PLANE(S, T, 2,  1,  1,  7,  6, 13, 25, 19,  8, 20, 18, 0, 0);        \
+        PLANE(S, T, 3,  4, 27,  5, 36, 11, 10, 17, 15, 23, 56, 0, 0);        \
+        PLANE(S, T, 4,  2, 62,  8, 55, 14, 39, 15, 41, 21,  2, 0, 0);        \
+    } while (0)
+
+/* RC[ir] as (low, high) 32-bit halves. */
+static const uint32_t keccak_rc32[48] = {
+    0x00000001u, 0x00000000u, 0x00008082u, 0x00000000u,   /* RC[0], RC[1] */
+    0x0000808au, 0x80000000u, 0x80008000u, 0x80000000u,   /* RC[2], RC[3] */
+    0x0000808bu, 0x00000000u, 0x80000001u, 0x00000000u,   /* RC[4], RC[5] */
+    0x80008081u, 0x80000000u, 0x00008009u, 0x80000000u,   /* RC[6], RC[7] */
+    0x0000008au, 0x00000000u, 0x00000088u, 0x00000000u,   /* RC[8], RC[9] */
+    0x80008009u, 0x00000000u, 0x8000000au, 0x00000000u,   /* RC[10], RC[11] */
+    0x8000808bu, 0x00000000u, 0x0000008bu, 0x80000000u,   /* RC[12], RC[13] */
+    0x00008089u, 0x80000000u, 0x00008003u, 0x80000000u,   /* RC[14], RC[15] */
+    0x00008002u, 0x80000000u, 0x00000080u, 0x80000000u,   /* RC[16], RC[17] */
+    0x0000800au, 0x00000000u, 0x8000000au, 0x80000000u,   /* RC[18], RC[19] */
+    0x80008081u, 0x80000000u, 0x00008080u, 0x80000000u,   /* RC[20], RC[21] */
+    0x80000001u, 0x00000000u, 0x80008008u, 0x80000000u,   /* RC[22], RC[23] */
 };
 
-/* rho offset of lane x + 5y (FIPS 202 §3.2.2, Table 2). */
-static const uint8_t keccak_rho[25] = {
-     0,  1, 62, 28, 27,
-    36, 44,  6, 55, 20,
-     3, 10, 43, 25, 39,
-    41, 45, 15, 21,  8,
-    18,  2, 61, 56, 14,
-};
-
-/* pi (FIPS 202 §3.2.3): A'[x, y] = A[(x + 3y) mod 5, x]; entry X + 5Y is
- * the source lane of output lane X + 5Y. */
-static const uint8_t keccak_pi_src[25] = {
-     0,  6, 12, 18, 24,
-     3,  9, 10, 16, 22,
-     1,  7, 13, 19, 20,
-     4,  5, 11, 17, 23,
-     2,  8, 14, 15, 21,
-};
-
-static inline uint64_t rol64(uint64_t v, unsigned n)
-{
-    return n ? (v << n) | (v >> (64 - n)) : v;
-}
-
+#if defined(__XTENSA__)
+/* GCC's pre-allocation scheduler hoists the loads of a round ahead of
+ * their use and runs out of the 14 windowed registers (REFERENCE.md §3.1:
+ * 16 visible ARs, a0 / a1 taken): measured on the two-round form of this
+ * function (Xtensa GCC 14.2, -O2), 1 243 static instructions and 422
+ * sp-relative loads / stores with it, 1 026 and 188 without. Host GCC
+ * keeps its default. */
+__attribute__((optimize("no-schedule-insns")))
+#endif
 void keccak_f1600(keccak_state_t *s)
 {
-    uint64_t *a = s->q;
-    uint64_t c[5], b[25];
+    uint32_t e[50], c[10], d[10];
+    uint32_t *src = s->w, *dst = e;
+    const uint32_t *rc = keccak_rc32;
 
-    for (int ir = 0; ir < 24; ir++) {
-        /* theta */
-        for (int x = 0; x < 5; x++) {
-            c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
-        }
-        for (int x = 0; x < 5; x++) {
-            const uint64_t d = c[(x + 4) % 5] ^ rol64(c[(x + 1) % 5], 1);
-            for (int y = 0; y < 25; y += 5) {
-                a[x + y] ^= d;
-            }
-        }
-        /* rho and pi */
-        for (int i = 0; i < 25; i++) {
-            const unsigned src = keccak_pi_src[i];
-            b[i] = rol64(a[src], keccak_rho[src]);
-        }
-        /* chi */
-        for (int y = 0; y < 25; y += 5) {
-            for (int x = 0; x < 5; x++) {
-                a[x + y] = b[x + y] ^ (~b[(x + 1) % 5 + y] & b[(x + 2) % 5 + y]);
-            }
-        }
-        /* iota */
-        a[0] ^= keccak_rc[ir];
+    for (int i = 0; i < 24; i++, rc += 2) {
+        /* The state lives in memory: without this barrier GCC promotes
+         * the words of both buffers to pseudo-registers across iterations
+         * (store motion / SRA) and spills them (an 864-B frame measured). */
+        __asm__ volatile("" : "+r"(src), "+r"(dst) : "r"(c), "r"(d) : "memory");
+        ROUND(src, dst, rc[0], rc[1]);
+        uint32_t *const t = src;
+        src = dst;
+        dst = t;
     }
+    /* 24 rounds: the last one wrote s->w. */
+    tl_secure_zero(e, sizeof(e));
     tl_secure_zero(c, sizeof(c));
-    tl_secure_zero(b, sizeof(b));
+    tl_secure_zero(d, sizeof(d));
 }
 
 void keccak_init(keccak_ctx_t *c, uint32_t rate)
