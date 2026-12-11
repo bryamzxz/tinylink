@@ -18,43 +18,65 @@
 /* --- Protocol constants ---------------------------------------------- */
 
 const uint8_t WG_CONSTRUCTION[37]  = "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
+const uint8_t WG_CONSTRUCTION_HYBRID[50] =
+    "Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s";
+_Static_assert(sizeof("Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s") - 1 ==
+               sizeof(WG_CONSTRUCTION_HYBRID), "hybrid construction name length");
 const uint8_t WG_IDENTIFIER[34]    = "WireGuard v1 zx2c4 Jason@zx2c4.com";
 const uint8_t WG_LABEL_MAC1[8]     = "mac1----";
 const uint8_t WG_LABEL_COOKIE[8]   = "cookie--";
 
 /* --- Lazy initialization of derived initial constants ---------------- */
 
-static uint8_t s_initial_chain_key[WG_HASH_LEN];
-static uint8_t s_initial_hash[WG_HASH_LEN];
+/* [0] = IKpsk2, [1] = IKhfs+psk2 (hybrid). */
+static uint8_t s_initial_chain_key[2][WG_HASH_LEN];
+static uint8_t s_initial_hash[2][WG_HASH_LEN];
 static bool    s_initial_constants_ready;
 
-static void compute_initial_constants(void)
+static void compute_initial_pair(int i, const uint8_t *construction, size_t len)
 {
-    /* INITIAL_CHAIN_KEY = BLAKE2s(WG_CONSTRUCTION). */
+    /* INITIAL_CHAIN_KEY = BLAKE2s(construction). */
     blake2s_state st;
     blake2s_init(&st, WG_HASH_LEN);
-    blake2s_update(&st, WG_CONSTRUCTION, sizeof(WG_CONSTRUCTION));
-    blake2s_final(&st, s_initial_chain_key, WG_HASH_LEN);
+    blake2s_update(&st, construction, len);
+    blake2s_final(&st, s_initial_chain_key[i], WG_HASH_LEN);
 
     /* INITIAL_HASH = BLAKE2s(INITIAL_CHAIN_KEY || WG_IDENTIFIER). */
     blake2s_init(&st, WG_HASH_LEN);
-    blake2s_update(&st, s_initial_chain_key, WG_HASH_LEN);
+    blake2s_update(&st, s_initial_chain_key[i], WG_HASH_LEN);
     blake2s_update(&st, WG_IDENTIFIER, sizeof(WG_IDENTIFIER));
-    blake2s_final(&st, s_initial_hash, WG_HASH_LEN);
+    blake2s_final(&st, s_initial_hash[i], WG_HASH_LEN);
+}
 
+static void compute_initial_constants(void)
+{
+    compute_initial_pair(0, WG_CONSTRUCTION, sizeof(WG_CONSTRUCTION));
+    compute_initial_pair(1, WG_CONSTRUCTION_HYBRID, sizeof(WG_CONSTRUCTION_HYBRID));
     s_initial_constants_ready = true;
 }
 
 const uint8_t *wg_initial_chain_key(void)
 {
     if (!s_initial_constants_ready) compute_initial_constants();
-    return s_initial_chain_key;
+    return s_initial_chain_key[0];
 }
 
 const uint8_t *wg_initial_hash(void)
 {
     if (!s_initial_constants_ready) compute_initial_constants();
-    return s_initial_hash;
+    return s_initial_hash[0];
+}
+
+const uint8_t *wg_initial_chain_key_hybrid(void)
+{
+    if (!s_initial_constants_ready) compute_initial_constants();
+    return s_initial_chain_key[1];
+}
+
+const uint8_t *wg_initial_hash_hybrid(void)
+{
+    if (!s_initial_constants_ready) compute_initial_constants();
+    return s_initial_hash[1];
 }
 
 /* --- Protocol helpers ------------------------------------------------- */

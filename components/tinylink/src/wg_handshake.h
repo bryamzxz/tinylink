@@ -13,6 +13,15 @@
 //   4. wg_handshake_process_response(state, &resp, send_key, recv_key)
 //                                                          [step 3b]
 //
+// Two handshakes share the state machine (1.4.x): the classical Noise
+// IKpsk2 above, and the hybrid post-quantum IKhfs+psk2 of Tailscale
+// v1.106 (capver 152) — steps 2 and 4 through the *_hybrid functions,
+// 1 348 B out and 1 196 B back, an ephemeral ML-KEM-768 key agreement
+// mixed in next to the ephemeral X25519 one. Which one a peer speaks
+// comes from the netmap, never from the wire: a responder drops the
+// kind it does not expect, and so do we (a response of the other kind
+// than the INIT in flight is refused).
+//
 // All intermediate Noise state lives in `struct wg_handshake_state`.
 // The struct holds private keys and the chaining key: once transport
 // keys have been derived, wipe the live Noise material with
@@ -23,6 +32,7 @@
 
 #include <stdint.h>
 
+#include "crypto/mlkem768.h"
 #include "wg_proto.h"
 
 #ifdef __cplusplus
@@ -53,6 +63,22 @@ struct wg_handshake_state {
     uint8_t  armed;                        /* an INIT was built and no response
                                             * accepted since: process_response
                                             * refuses an unarmed state */
+    uint8_t  hybrid;                       /* that INIT is IKhfs+psk2: kem below
+                                            * is live, only a hybrid response
+                                            * answers it */
+
+    /* --- Hybrid handshake: the ephemeral ML-KEM-768 pair of the INIT in
+     * flight. Static on purpose (no heap, CONTRIBUTING rule 3): the
+     * decapsulation key waits here for the response, the ciphertext is
+     * opened into ct (the AEAD needs an output buffer and the message
+     * is const — it may sit in the DERP client's frame), ws is the
+     * primitive's scratch, so that neither wg_rx nor the long-poll task
+     * pays for ML-KEM on its stack. */
+    struct {
+        uint8_t       dk[MLKEM768_DK_LEN];
+        uint8_t       ct[MLKEM768_CT_LEN];
+        mlkem768_ws_t ws;
+    } kem;
 };
 
 /* Arm the state for a new handshake attempt. The per-peer derivations
@@ -85,6 +111,18 @@ int wg_handshake_create_initiation(struct wg_handshake_state *st,
                                    uint32_t local_index,
                                    struct wg_msg_initiation *msg);
 
+/* The hybrid INIT (IKhfs+psk2, wireguard-go 9d8961514
+ * CreateMessageInitiation): an ML-KEM-768 pair is generated first, its
+ * encapsulation key sealed with the `es` key at nonce 0 and mixed into
+ * the hash; the static follows under the same key at nonce 1. The rest
+ * is the classical message. `retry` sets WG_HS_RETRY_FLAG (see
+ * wg_proto.h): this INIT follows one that went unanswered. 1 348 bytes
+ * to *msg. The state then accepts only
+ * wg_handshake_process_response_hybrid. */
+int wg_handshake_create_initiation_hybrid(struct wg_handshake_state *st,
+                                          uint32_t local_index, int retry,
+                                          struct wg_msg_initiation_hybrid *msg);
+
 /* Process a 92-byte MessageResponse from the responder. Validates
  * type, receiver_index against the local_index we picked, decrypts
  * the empty AEAD payload (the tag check is the actual handshake
@@ -107,8 +145,21 @@ int wg_handshake_process_response(struct wg_handshake_state *st,
                                   uint8_t recv_key[WG_KEY_LEN],
                                   uint32_t *out_remote_index);
 
-/* Wipe the live Noise material (chaining key, hash, ephemeral pair,
- * local index, armed) and keep the identity + per-peer cache for the
+/* The 1 196-byte hybrid response to a hybrid INIT (ConsumeMessageResponse):
+ * as above, except that `ee` is mixed with KDF2 and its key opens the
+ * sealed ML-KEM-768 ciphertext, whose decapsulated secret is mixed next.
+ * Order of work for junk aimed at our receiver index: the keyed mac1
+ * first, then one X25519 and the AEAD over the ciphertext — only a
+ * response from the holder of the peer's static key reaches the
+ * decapsulation. WG_HS_RETRY_FLAG is accepted and ignored. */
+int wg_handshake_process_response_hybrid(struct wg_handshake_state *st,
+                                         const struct wg_msg_response_hybrid *msg,
+                                         uint8_t send_key[WG_KEY_LEN],
+                                         uint8_t recv_key[WG_KEY_LEN],
+                                         uint32_t *out_remote_index);
+
+/* Wipe the live Noise material (chaining key, hash, ephemeral pair, the
+ * ML-KEM decapsulation key, local index, armed) and keep the identity + per-peer cache for the
  * next attempt. Call once transport keys have been split. A scrubbed
  * state accepts no response until the next
  * wg_handshake_create_initiation. */

@@ -39,6 +39,51 @@ below says what ran on the host, in QEMU and on the sensor.
 
 <!-- 1.4.x entries: newest first -->
 
+#### 1.4.16 — WireGuard: the hybrid post-quantum handshake, initiator side
+
+- `wg_handshake.c` builds and answers both kinds through one builder
+  each: `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` as before (the classical
+  path is byte for byte what 1.4.0 sends — its suite is untouched and
+  passes) and `Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s`, the
+  handshake of Tailscale v1.106 (wireguard-go `9d8961514`). The hybrid
+  INIT is 1 348 B: an ML-KEM-768 pair is generated per INIT and its
+  encapsulation key sealed with the `es` key at nonce 0, the static
+  follows at nonce 1. The hybrid response is 1 196 B: `ee` is mixed with
+  KDF2, its key opens the sealed ciphertext, and the decapsulated secret
+  is mixed next. Wire format and transcript: `docs/PROTOCOL.md`.
+- **Order of work for junk aimed at our receiver index**: the keyed
+  mac1, then one X25519 and the AEAD over the ciphertext; only a
+  response from the holder of the peer's static key reaches the
+  decapsulation. A refused response of either kind leaves the Noise
+  state, the keys and the ML-KEM pair as they were (tested per field).
+- **Retry flag** (wireguard-go `370747cf8`): bit 31 of the type word,
+  set on a hybrid INIT that replaces an unanswered one and accepted on a
+  hybrid response; under mac1, outside the handshake hash. A classical
+  message never carries it and a classical response with it is still
+  refused.
+- **Deterministic memory**: the decapsulation key (2 400 B), the opened
+  ciphertext (1 088 B) and the primitive's workspace (2 384 B) are
+  static, inside `struct wg_handshake_state` (364 → 6 240 B): no heap,
+  and neither `wg_rx` nor the long-poll task pays for ML-KEM on its
+  stack. The encapsulation key is generated straight into the message
+  and sealed in place. The decapsulation key is scrubbed with the rest
+  of the live Noise material.
+- **Validated against the real responder**: `test_wg_hybrid` replays
+  transcripts in which the unmodified responder of
+  tailscale/wireguard-go `5d2f71d36889` (the revision v1.106.4 pins)
+  accepted INITs built by this code and answered them — three hybrid
+  (no PSK, PSK, retry flag) and one classical; its responses must yield
+  its transport keys. The generator is in the tree
+  (`tools/test/ref/wg_hybrid_oracle/`). The same transcripts recorded
+  with OpenSSL 4.1's ML-KEM in place of ours carry byte-identical INITs
+  up to the timestamp. Plus a responder written in the test from
+  `noise-protocol.go`, and the rejects: the other kind, every tampered
+  field, each reserved bit, a wrong PSK, 1 088 sealed random bytes
+  (implicit rejection), a response to a replaced INIT, 25 rekeys.
+- Nothing sends a hybrid INIT yet (1.4.17 wires it; the capver is still
+  148). Host: CI floor 2 862 → **3 020** (`test_wg_hybrid`, 158 cases),
+  ASan + UBSan clean.
+
 #### 1.4.15 — bench: ML-KEM-768 on the chip (opt-in)
 
 - `CONFIG_TINYLINK_BENCH_MLKEM` (default n; log tag `bench-mlkem:`):
