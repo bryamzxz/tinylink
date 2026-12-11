@@ -146,52 +146,84 @@ static inline int16_t decompress(uint32_t y, unsigned d)
 
 /* ---- NTT (FIPS 203 Algorithms 9–11) ------------------------------------ */
 
+/* Forward NTT, two layers per pass (lengths 2L and L) on quads
+ * (j, j+L, j+2L, j+3L): each coefficient is loaded and stored once per two
+ * layers, and one pointer reaches all four with constant offsets (at most
+ * 6L = 384 bytes; l16si / s16i take 0..510). Layer of length M uses
+ * zetas[128/M + g] for its group g (Algorithm 9's k). */
+#define NTT_PASS(L) do {                                                      \
+        const unsigned G1 = 128 / (2 * (L));                                  \
+        for (unsigned g = 0; g < G1; g++) {                                   \
+            const int32_t z1 = zetas[G1 + g], q1 = zetas_q32[G1 + g];         \
+            const int32_t z2 = zetas[2 * G1 + 2 * g], q2 = zetas_q32[2 * G1 + 2 * g]; \
+            const int32_t z3 = zetas[2 * G1 + 2 * g + 1], q3 = zetas_q32[2 * G1 + 2 * g + 1]; \
+            int16_t *p = r + 4 * (L) * g;                                     \
+            for (unsigned j = 0; j < (L); j++, p++) {                         \
+                int32_t a0 = p[0], a1 = p[L], a2 = p[2 * (L)], a3 = p[3 * (L)]; \
+                int32_t t;                                                    \
+                t = mulmod(a2, z1, q1); a2 = a0 - t; a0 += t;                 \
+                t = mulmod(a3, z1, q1); a3 = a1 - t; a1 += t;                 \
+                t = mulmod(a1, z2, q2); a1 = a0 - t; a0 += t;                 \
+                t = mulmod(a3, z3, q3); a3 = a2 - t; a2 += t;                 \
+                p[0] = (int16_t)a0; p[L] = (int16_t)a1;                       \
+                p[2 * (L)] = (int16_t)a2; p[3 * (L)] = (int16_t)a3;           \
+            }                                                                 \
+        }                                                                     \
+    } while (0)
+
 /* In place, input |r| < q, output in [0, q] (bit-reversed order of
- * Algorithm 9). Each layer adds at most q to |r|; the last one reduces. */
+ * Algorithm 9). Each layer adds at most q to |r| (mulmod is in [0, q]),
+ * so |r| < 7q before the last layer, which reduces. */
 static void ntt(int16_t r[MLKEM768_N])
 {
-    unsigned k = 1;
-    for (unsigned len = 128; len >= 4; len >>= 1) {
-        for (unsigned start = 0; start < MLKEM768_N; start += 2 * len) {
-            const int32_t z = zetas[k], zq = zetas_q32[k];
-            k++;
-            for (unsigned j = start; j < start + len; j++) {
-                const int32_t t = mulmod(r[j + len], z, zq), a = r[j];
-                r[j + len] = (int16_t)(a - t);
-                r[j] = (int16_t)(a + t);
-            }
-        }
-    }
-    for (unsigned start = 0; start < MLKEM768_N; start += 4) {   /* len = 2 */
-        const int32_t z = zetas[k], zq = zetas_q32[k];
-        k++;
-        for (unsigned j = start; j < start + 2; j++) {
-            const int32_t t = mulmod(r[j + 2], z, zq), a = r[j];
-            r[j + 2] = (int16_t)red32(a - t);
-            r[j] = (int16_t)red32(a + t);
+    NTT_PASS(64);   /* lengths 128, 64 */
+    NTT_PASS(16);   /* 32, 16 */
+    NTT_PASS(4);    /* 8, 4 */
+    for (unsigned g = 0; g < 64; g++) {   /* length 2, zetas[64..127] */
+        const int32_t z = zetas[64 + g], zq = zetas_q32[64 + g];
+        int16_t *p = r + 4 * g;
+        for (unsigned j = 0; j < 2; j++) {
+            const int32_t t = mulmod(p[j + 2], z, zq), a = p[j];
+            p[j + 2] = (int16_t)red32(a - t);
+            p[j] = (int16_t)red32(a + t);
         }
     }
 }
 
+/* Inverse NTT, two layers per pass (lengths L and 2L, Gentleman-Sande):
+ * the layer of length M uses zetas[2·128/M - 1 - g] for its group g
+ * (Algorithm 10's k, counting down). R1 / R2: reduce that layer's sums. */
+#define SUM(x, R) ((R) ? red32(x) : (x))
+#define INTT_PASS(L, R1, R2) do {                                             \
+        const unsigned G1 = 128 / (L);                                        \
+        for (unsigned h = 0; h < G1 / 2; h++) {                               \
+            const int32_t za = zetas[2 * G1 - 1 - 2 * h], qa = zetas_q32[2 * G1 - 1 - 2 * h]; \
+            const int32_t zb = zetas[2 * G1 - 2 - 2 * h], qb = zetas_q32[2 * G1 - 2 - 2 * h]; \
+            const int32_t zc = zetas[G1 - 1 - h], qc = zetas_q32[G1 - 1 - h]; \
+            int16_t *p = r + 4 * (L) * h;                                     \
+            for (unsigned j = 0; j < (L); j++, p++) {                         \
+                int32_t a0 = p[0], a1 = p[L], a2 = p[2 * (L)], a3 = p[3 * (L)]; \
+                int32_t s;                                                    \
+                s = SUM(a0 + a1, R1); a1 = mulmod(a1 - a0, za, qa); a0 = s;   \
+                s = SUM(a2 + a3, R1); a3 = mulmod(a3 - a2, zb, qb); a2 = s;   \
+                s = SUM(a0 + a2, R2); a2 = mulmod(a2 - a0, zc, qc); a0 = s;   \
+                s = SUM(a1 + a3, R2); a3 = mulmod(a3 - a1, zc, qc); a1 = s;   \
+                p[0] = (int16_t)a0; p[L] = (int16_t)a1;                       \
+                p[2 * (L)] = (int16_t)a2; p[3 * (L)] = (int16_t)a3;           \
+            }                                                                 \
+        }                                                                     \
+    } while (0)
+
 /* In place, input in [0, 4q], output in [0, q], including the 1/128 of
  * Algorithm 10 (folded into the last layer). The sums double per layer:
- * they are reduced in layers 1 and 4, so they never exceed 8q < 2^15. */
+ * they are reduced in the layers of length 2 and 16, so they never exceed
+ * 8q < 2^15. */
 static void invntt(int16_t r[MLKEM768_N])
 {
-    unsigned k = 127;
-    for (unsigned len = 2; len <= 64; len <<= 1) {
-        const int reduce = len == 2 || len == 16;
-        for (unsigned start = 0; start < MLKEM768_N; start += 2 * len) {
-            const int32_t z = zetas[k], zq = zetas_q32[k];
-            k--;
-            for (unsigned j = start; j < start + len; j++) {
-                const int32_t a = r[j], b = r[j + len];
-                r[j] = (int16_t)(reduce ? red32(a + b) : a + b);
-                r[j + len] = (int16_t)mulmod(b - a, z, zq);
-            }
-        }
-    }
-    /* len = 128 with f = 128^-1 = -26 and zeta_1 · f = 1652 (mod q) */
+    INTT_PASS(2, 1, 0);    /* lengths 2 (reduced), 4 */
+    INTT_PASS(8, 0, 1);    /* 8, 16 (reduced) */
+    INTT_PASS(32, 0, 0);   /* 32, 64 */
+    /* length 128 with f = 128^-1 = -26 and zeta_1 · f = 1652 (mod q) */
     for (unsigned j = 0; j < 128; j++) {
         const int32_t a = r[j], b = r[j + 128];
         r[j] = (int16_t)mulmod(a + b, -26, -33544353);

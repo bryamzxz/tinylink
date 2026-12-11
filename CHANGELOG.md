@@ -39,6 +39,17 @@ below says what ran on the host, in QEMU and on the sensor.
 
 <!-- 1.4.x entries: newest first -->
 
+#### 1.4.12 — ML-KEM: NTT and inverse NTT two layers per pass
+
+- Two layers are merged into one pass over quads (j, j+L, j+2L, j+3L)
+  with three ζ pairs in registers: each coefficient is loaded and
+  stored once per two layers, and one pointer reaches all four with
+  constant `l16si` / `s16i` offsets.
+- **Measured (QEMU, relative):** keygen 813 346 → 786 700; decaps
+  986 079 → **913 271**; stack unchanged; flash 7 106 → 8 208 B. One
+  function with a run-time pass length cost +427 B instead of +1 102 B
+  but measured 965 013 for decaps — not taken.
+
 #### 1.4.11 — ML-KEM: the matrix sampler four coefficients at a time
 
 - The fused SampleNTT × base-multiplication loop spent ~93 instructions
