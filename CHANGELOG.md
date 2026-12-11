@@ -94,6 +94,31 @@ below says what ran on the host, in QEMU and on the sensor.
   default image does not contain it.
 - In QEMU: both KATs pass; keygen 187 255 and decaps 215 177 `CCOUNT`
   ticks (relative), decapsulation spread 1 tick over 8 ciphertexts.
+- **Measured on the chip** (the sensor, ESP32-D0WD-V3 rev 3.1 at
+  240 MHz, 1.4.15 `0824f51` + the bench option, 2026-12-10; interrupts
+  masked per call, 6 runs each):
+
+  | | CPU cycles | time | stack |
+  |---|---:|---:|---:|
+  | key generation | 954 166 – 954 189 | **3.98 ms** | 640 B |
+  | decapsulation, valid ciphertext | 1 081 213 – 1 081 789 | **4.51 ms** | 720 B |
+  | decapsulation, invalid ciphertext | 1 081 219 – 1 081 807 | 4.51 ms | 720 B |
+  | encapsulation (bench only) | 996 716 – 997 282 | 4.15 ms | 688 B |
+
+  Constant time on the chip: over eight ciphertexts under one key
+  (valid, tampered, random) the per-input minimum is the same
+  1 081 219 cycles, spread 0; the same input repeats within 585 cycles.
+  Both known-answer tests pass on the chip (ACVP keyGen, 100 rounds of
+  Go's accumulated test). One hybrid handshake therefore costs about
+  **8.5 ms** of ML-KEM on top of the four X25519 at 12.6 ms each
+  (1.22 cycles per QEMU-counted instruction). The stack figures are
+  with encapsulation compiled in; the firmware's own (no
+  encapsulation) are 672 / 704 B static. The sensor then came up as
+  usual (session up, classical).
+- Verified at this commit in a clean worktree: host suite and ASan +
+  UBSan 0 FAIL / 0 reports, `tools/qemu_crypto` 11 suites / 0 failed,
+  firmware 0 warnings, image 759 424 B (unchanged: nothing calls the
+  primitive yet).
 
 #### 1.4.14 — ML-KEM: compression on unreduced inputs
 
