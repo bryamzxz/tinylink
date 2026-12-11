@@ -26,7 +26,7 @@ concurrency:
 env:
   # Strict per-case count of `[name] OK` lines the suite must reach.
   # Bump when tests are added (see CHANGELOG for the running number).
-  HOST_TESTS_MIN_OK: 3037
+  HOST_TESTS_MIN_OK: 3042
 
 jobs:
   host-tests:
@@ -132,6 +132,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
 
+      # tools/crypto_objcheck.py reads the ML-KEM / Keccak objects of this
+      # build: no division instruction or libgcc helper (KyberSlash is a
+      # compiler choice, not a source line), and the stack frames the
+      # review measured. A toolchain bump that changes either fails here.
       - name: ESP-IDF build
         uses: espressif/esp-idf-ci-action@v1
         with:
@@ -141,6 +145,7 @@ jobs:
           command: |
             idf.py set-target ${{ matrix.target }} && \
             idf.py build && \
+            python tools/crypto_objcheck.py --build build && \
             idf.py size --format json > build/size.json && \
             idf.py size-components > build/size-components.txt
 

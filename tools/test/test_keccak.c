@@ -16,6 +16,9 @@
 //    it), absorbing 0 bytes is a no-op;
 //  - every input alignment against every state offset mod 4: the word
 //    paths of the absorb (aligned / unaligned input) against its byte path.
+//  - keccak_f1600 itself against a plain 64-bit permutation written from
+//    FIPS 202 §3.2 (rho offsets and round constants computed, not copied):
+//    on the target this is the direct check of the SAR-based rotates.
 // The same file runs on the ESP32 in tools/qemu_crypto (main renamed).
 
 #include <stdint.h>
@@ -278,8 +281,77 @@ static void alignment_tests(void)
     report(name, bad);
 }
 
+/* Keccak-p[1600, 24] written from FIPS 202 §3.2 alone — 64-bit lanes,
+ * the rho offsets from the (t + 1)(t + 2)/2 walk of §3.2.2 and the round
+ * constants from the rc(t) LFSR of §3.2.5 — so nothing here shares a
+ * table, a lane split or a rotate macro with keccak.c. */
+static void ref_f1600(uint64_t a[25])
+{
+    unsigned lfsr = 1;
+    for (int round = 0; round < 24; round++) {
+        uint64_t c[5], b[25];
+        for (int x = 0; x < 5; x++) {
+            c[x] = a[x] ^ a[x + 5] ^ a[x + 10] ^ a[x + 15] ^ a[x + 20];
+        }
+        for (int x = 0; x < 5; x++) {
+            const uint64_t r = c[(x + 1) % 5];
+            const uint64_t d = c[(x + 4) % 5] ^ ((r << 1) | (r >> 63));
+            for (int y = 0; y < 25; y += 5) {
+                a[x + y] ^= d;
+            }
+        }
+        /* rho and pi together: lane (x, y) rotated lands on (y, 2x + 3y). */
+        b[0] = a[0];
+        for (int t = 0, x = 1, y = 0; t < 24; t++) {
+            const unsigned off = (unsigned)((t + 1) * (t + 2) / 2) % 64;
+            const uint64_t v = a[x + 5 * y];
+            const int nx = y, ny = (2 * x + 3 * y) % 5;
+            b[nx + 5 * ny] = off ? (v << off) | (v >> (64 - off)) : v;
+            x = nx;
+            y = ny;
+        }
+        for (int y = 0; y < 25; y += 5) {
+            for (int x = 0; x < 5; x++) {
+                a[x + y] = b[x + y] ^ (~b[(x + 1) % 5 + y] & b[(x + 2) % 5 + y]);
+            }
+        }
+        for (int j = 0; j < 7; j++) {
+            if (lfsr & 1) {
+                a[0] ^= 1ULL << ((1u << j) - 1);
+            }
+            lfsr = (lfsr << 1) ^ ((lfsr & 0x80) ? 0x171 : 0);
+        }
+    }
+}
+
+static void permutation_tests(void)
+{
+    int bad = 0;
+    keccak_state_t st;
+    uint64_t ref[25];
+    for (int t = 0; t < RANDOM_TRIALS + 4; t++) {
+        for (size_t i = 0; i < sizeof(st.b); i++) {
+            /* all-zero, all-ones, one bit, a single dense lane, then random */
+            st.b[i] = t == 0 ? 0 : t == 1 ? 0xff : t == 2 ? (i == 199) << 7
+                    : t == 3 ? (i / 8 == 12 ? 0xff : 0) : (uint8_t)rnd();
+        }
+        memcpy(ref, st.b, sizeof(ref));
+        /* chained: the output of one permutation is the next one's input */
+        for (int k = 0; k < 3; k++) {
+            keccak_f1600(&st);
+            ref_f1600(ref);
+            bad += memcmp(ref, st.b, sizeof(ref)) != 0;
+        }
+    }
+    char name[120];
+    snprintf(name, sizeof(name), "keccak_f1600 against a 64-bit FIPS 202 permutation "
+             "(computed rho offsets and round constants), %d states x 3", RANDOM_TRIALS + 4);
+    report(name, bad);
+}
+
 int main(void)
 {
+    permutation_tests();
     kat_tests();
     monte_tests();
     random_split_tests();

@@ -9,15 +9,23 @@
 // words lives in the caller's mlkem768_ws_t (its size is visible here so
 // it can be static or embedded); the peak stack of each call, Keccak
 // included, is bounded at 1 KiB (measured numbers in mlkem768.c). Each
-// call leaves the workspace and its own named stack temporaries zeroed
-// (tl_secure_zero); compiler spills below the caller's stack pointer are
-// not scrubbed (docs/SECURITY-MODEL.md, as for X25519).
+// call leaves the workspace and every named stack temporary that held a
+// secret zeroed (tl_secure_zero; the sampler's candidates and matrix
+// indices are public and stay). Compiler spills below the caller's stack
+// pointer are not scrubbed (docs/SECURITY-MODEL.md, as for X25519):
+// measured after a call, a few words of Keccak column parities and of
+// noise coefficients, no chunk of d, z, the secret vector, m', the
+// re-encryption coins or the shared secret.
 //
 // Concurrency: one call at a time per workspace (the caller's lock);
 // calls on distinct workspaces are independent. No global state.
 //
 // Buffers: byte arrays of any alignment. Outputs must not overlap any
-// input or each other (ek / dk / seed in keygen; ss / ct / dk in decaps).
+// input, each other or the workspace (ek / dk / seed / *ws in keygen;
+// ss / ct / dk / *ws in decaps), and no input may lie in the workspace.
+// Nothing checks it and the failures are silent: a shared secret inside
+// the workspace comes back all-zero (the final scrub), a seed over dk
+// replaces z — the implicit-rejection secret — with key-encoding bytes.
 // The caller provides the randomness (esp_fill_random) in seed / m.
 //
 // Constant time: no branch, memory index or variable-latency instruction

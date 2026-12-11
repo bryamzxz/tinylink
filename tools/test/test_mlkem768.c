@@ -176,8 +176,10 @@ static void internal_tests(void)
         zs[128] = -26;  zqs[128] = -33544353;
         zs[129] = 1652; zqs[129] = 2131356555;
         for (int i = 0; i < 130; i++) {
-            bad += modq(zs[i] * 4294967296LL - (int64_t)zqs[i] * Q) > Q / 2 + 1 &&
-                   modq((int64_t)zqs[i] * Q - zs[i] * 4294967296LL) > Q / 2 + 1;   /* z' = round(z 2^32 / q) */
+            /* z' = round(z 2^32 / q) exactly: |z 2^32 - z' q| <= q / 2
+             * (q is odd, so the nearest integer is unique). */
+            const int64_t err = zs[i] * 4294967296LL - (int64_t)zqs[i] * Q;
+            bad += 2 * err > Q || 2 * err < -Q;
             for (int32_t b = -32768; b < 32768; b++) {
                 const int32_t r = mulmod(b, zs[i], zqs[i]);
                 bad += r < 0 || r > Q || modq((int64_t)b * zs[i] - r) != 0;

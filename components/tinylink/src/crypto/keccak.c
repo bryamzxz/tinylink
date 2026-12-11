@@ -55,8 +55,17 @@
  * Xtensa has no and-not, so chi's x ^ (~y & z) costs a NOT; lane
  * complementing (below) leaves one NOT per plane. */
 
+/* n is a constant below 64, never 32: at n = 32 the Xtensa form would
+ * load SAR = 0 and return the halves unswapped, silently, while the host
+ * form rotates. No rho offset of FIPS 202 is 32; the assert keeps "both
+ * forms are the same function" true for any future use. (n = 0 only
+ * reaches this macro in LANE's dead branch; used live it would not
+ * assemble on the target — `ssai 32`.) */
+#define ROL64_N_OK(n) \
+    _Static_assert((n) >= 0 && (n) < 64 && (n) != 32, "ROL64: n below 64, not 32")
 #if defined(__XTENSA__)
 #define ROL64(olo, ohi, lo, hi, n) do {                                       \
+        ROL64_N_OK(n);                                                        \
         if ((n) < 32) {                                                       \
             __asm__("ssai %4\n\tsrc %0, %2, %3\n\tsrc %1, %3, %2"            \
                     : "=&a"(olo), "=a"(ohi) : "a"(lo), "a"(hi), "i"(32 - (n) % 32)); \
@@ -67,6 +76,7 @@
     } while (0)
 #else
 #define ROL64(olo, ohi, lo, hi, n) do {                                       \
+        ROL64_N_OK(n);                                                        \
         const uint64_t _v = ((uint64_t)(hi) << 32) | (lo);                    \
         const uint64_t _r = (_v << ((n) & 63)) | (_v >> ((64 - (n)) & 63)); \
         olo = (uint32_t)_r;                                                   \
@@ -191,7 +201,15 @@ static const uint32_t keccak_rc32[48] = {
  * 16 visible ARs, a0 / a1 taken): measured on the two-round form of this
  * function (Xtensa GCC 14.2, -O2), 1 243 static instructions and 422
  * sp-relative loads / stores with it, 1 026 and 188 without. Host GCC
- * keeps its default. */
+ * keeps its default.
+ * A function attribute and not a flag for the whole file: GCC documents
+ * `optimize` as not meant for production code, so its effect is pinned
+ * instead of assumed — tools/crypto_objcheck.py fails the CI build when
+ * this function's frame exceeds the 368 B it has with the attribute
+ * (this function as it is, -O2: 368 B, 1 691 B of code, 23 sp-relative
+ * loads / stores; without the attribute 384 B, 1 816 B, 64). The flag
+ * file-wide gives this function byte for byte the same code and
+ * reallocates keccak_absorb's registers, unmeasured: not taken. */
 __attribute__((optimize("no-schedule-insns")))
 #endif
 void keccak_f1600(keccak_state_t *s)

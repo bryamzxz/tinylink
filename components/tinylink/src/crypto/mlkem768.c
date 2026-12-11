@@ -335,7 +335,14 @@ static void stream_mul_acc(keccak_ctx_t *xof, int16_t acc[MLKEM768_N],
                 }
             }
             n -= k;
-            c[0] = c[k];   /* carry the remainder (garbage past n is harmless) */
+            /* Carry the remainder, n <= 3 after the subtraction. All
+             * three slots are copied without a branch on n: those at or
+             * past n hold stale candidates or, before the first group
+             * accepts three, nothing yet — an unspecified value, not
+             * undefined behaviour (elements of an array, C11 6.3.2.1p2),
+             * and never read as a candidate: every use is below n, where
+             * the next TAKEs write first. Public values either way. */
+            c[0] = c[k];
             c[1] = c[k + 1];
             c[2] = c[k + 2];
         }

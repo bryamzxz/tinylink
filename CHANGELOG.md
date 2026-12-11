@@ -39,6 +39,62 @@ below says what ran on the host, in QEMU and on the sensor.
 
 <!-- 1.4.x entries: newest first -->
 
+#### 1.4.18 — ML-KEM-768 / Keccak: independent review, its findings, three new guards
+
+- **Review** of `crypto/mlkem768.c` and `crypto/keccak.c` by a second
+  pair of eyes that did not write them, before the device speaks the
+  hybrid handshake: **no high or medium finding.** Checked on its own
+  terms, not by rerunning the suite: every range comment by interval
+  analysis over the loop structure (largest stored coefficient 6q + 2,
+  largest transient 8q, every `int16_t` conversion instrumented — no
+  overflow); CBD over all 2^32 words, Compress / Decompress / reductions
+  exhaustively; 1 440 decapsulations with out-of-range and aliased keys
+  against a plain FIPS 203 reference written with `%`; the permutation
+  and 680 key generations / decapsulations of the *firmware's own
+  objects* on QEMU against the host and the reference; the object code
+  for constant time (no division, no secret-indexed table, every branch
+  on a counter, a length or the public matrix seed; the FO comparison
+  and select branch-free).
+- **Findings, all low, fixed here.** `keccak.h` claimed every function
+  scrubs its frame: the named temporaries are, the compiler's spills are
+  not (project policy, `SECURITY-MODEL.md`) — measured after a
+  decapsulation, five words of column parities of the last permutation
+  and a few noise coefficients remain below the stack pointer, no chunk
+  of any key, seed, message or shared secret; the headers now say
+  exactly that. A table check in `test_mlkem768` could never fail (it
+  now checks `z' = round(z·2^32 / q)` exactly, and fails on an
+  off-by-one constant). `ROL64` at a count of 32 would be silently wrong
+  on the target and right on the host: unreachable (no rho offset is
+  32), now a `_Static_assert`. `mlkem768.h` states the no-overlap rule
+  for the workspace and what breaking it does.
+- **Three guards that outlive this review:**
+  - `test_mlkem_sampler`: the fused matrix sampler on 43 004 chosen XOF
+    streams — the 256th acceptance at every candidate index, every carry
+    at every block boundary, 3 to 57 blocks — against SampleNTT +
+    BaseCaseMultiply. SHAKE128 itself needs a fifth block once in 2^105.
+  - `test_keccak`: `keccak_f1600` against a 64-bit permutation written
+    from FIPS 202 §3.2 with computed rho offsets and round constants —
+    on the host and, in CI's QEMU job, on the LX6 code with its
+    SAR-based rotates.
+  - `tools/crypto_objcheck.py`, in the CI firmware build: the two
+    objects contain no division instruction, reference nothing but
+    Keccak, `memcpy`, `memset` and `tl_secure_zero` (no libgcc helper),
+    and keep the reviewed stack frames. KyberSlash is a compiler choice,
+    not a source line; a toolchain bump that makes it fails the build.
+- **Looked at and not taken:** `-fno-schedule-insns` for the whole of
+  `keccak.c` instead of the function attribute GCC calls "not for
+  production": the permutation comes out byte for byte the same, but
+  `keccak_absorb`'s registers move, unmeasured. The attribute stays and
+  its effect is pinned by the guard (368-B frame with it, 384 B and 41
+  more stack accesses without).
+- The firmware's crypto object code is identical to 1.4.17's
+  (disassembly compared); image 769 616 B. Host suite +5 cases, CI
+  floor 3 042.
+- Not checked by anyone: whether the multiplier's latency depends on its
+  operands on LX6 silicon (the on-chip spread over eight ciphertexts was
+  0 cycles, 1.4.15), electromagnetic side channels, and what an
+  interrupt frame leaves on the task stack.
+
 #### 1.4.17 — WireGuard: the hybrid handshake wired into the data plane
 
 - **Selection per peer, upstream's rule** (`peerUsesHybridHandshakes`):

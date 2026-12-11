@@ -39,7 +39,7 @@ TARGETS := test_blake2s test_curve25519 test_x25519 test_mapresp \
            test_http1 test_ctrl_json test_ts2021 test_hpack test_h2_core test_tls_resume \
            test_addr test_wifi_hint test_wifi_psk test_pwr_diag test_tlm_sched test_tls_offer \
            test_tls_rtc test_ts2021_e2e test_derp_wlock test_bodystat test_warm \
-           test_keccak test_mlkem768 test_wg_hybrid
+           test_keccak test_mlkem768 test_mlkem_sampler test_wg_hybrid
 
 all: $(TARGETS) $(H2_INTEROP) $(MLKEM_OSSL)
 
@@ -148,6 +148,14 @@ test_keccak: test_keccak.c keccak_kat.h $(CRYPTO)/keccak.c $(CRYPTO)/keccak.h $(
 test_mlkem768: test_mlkem768.c mlkem768_kat.h $(CRYPTO)/mlkem768.c $(CRYPTO)/mlkem768.h \
                $(CRYPTO)/keccak.c $(CRYPTO)/keccak.h $(CRYPTO)/secure_zero.h
 	$(CC) $(CFLAGS) -I$(CRYPTO) -o $@ test_mlkem768.c $(CRYPTO)/keccak.c
+
+# The fused matrix sampler on chosen XOF streams (carries, block
+# boundaries, 3 to 57 blocks) against SampleNTT + BaseCaseMultiply. It
+# replaces the Keccak functions with a block feeder: keccak.c is not
+# linked.
+test_mlkem_sampler: test_mlkem_sampler.c $(CRYPTO)/mlkem768.c $(CRYPTO)/mlkem768.h \
+                    $(CRYPTO)/keccak.h $(CRYPTO)/secure_zero.h
+	$(CC) $(CFLAGS) -I$(CRYPTO) -o $@ test_mlkem_sampler.c
 
 # Optional: ML-KEM-768 against the system OpenSSL's own FIPS 203 code,
 # live (same keys from the same seeds, encapsulation both ways, tampered
@@ -578,6 +586,7 @@ test: test_blake2s.run test_curve25519.run test_x25519.run test_mapresp.run \
       test_tls_resume.run test_addr.run test_wifi_hint.run test_wifi_psk.run test_pwr_diag.run \
       test_tlm_sched.run test_tls_offer.run test_tls_rtc.run test_ts2021_e2e.run \
       test_derp_wlock.run test_bodystat.run test_warm.run test_keccak.run test_mlkem768.run \
+      test_mlkem_sampler.run \
       h2_interop.run mlkem_openssl.run
 
 test_tls_rtc.run: test_tls_rtc
@@ -648,6 +657,9 @@ test_keccak.run: test_keccak
 
 test_mlkem768.run: test_mlkem768
 	$(RUNNER) ./test_mlkem768
+
+test_mlkem_sampler.run: test_mlkem_sampler
+	$(RUNNER) ./test_mlkem_sampler
 
 ifneq ($(MLKEM_OSSL),)
 mlkem_openssl.run: test_mlkem768_openssl

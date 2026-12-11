@@ -15,8 +15,14 @@
 // that sample straight out of the rate (mlkem768.c) read `s.b` directly.
 //
 // Not thread-safe per context; contexts hold no pointers and may be
-// copied. Every function scrubs what it leaves on its own stack frame;
-// a context's state is the caller's to scrub (tl_secure_zero).
+// copied. Every function zeroes its named stack temporaries
+// (tl_secure_zero); a context's state is the caller's to scrub. What the
+// compiler spills is not scrubbed, as for the rest of crypto/
+// (docs/SECURITY-MODEL.md): after a permutation keccak_f1600's frame
+// still holds five words — copies of column parities of the last round's
+// input, 160 bits of a function of the state — and keccak_absorb's
+// unaligned-input path the last input word it copied (no caller in the
+// firmware absorbs a secret from an unaligned address).
 
 #pragma once
 
