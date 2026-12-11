@@ -60,6 +60,20 @@ the sensor logs in CHANGELOG.md.
   for the 30-s RX-stale. Seen in the 1.4.0 soak after a ~70-s outage of
   the collector: a rekey answered via DERP, then 45 s with nothing from
   the peer, the RX-stale rekey at 30 s, answered on its 4th try.
+- **A relay that goes silent takes 120 s to be declared dead**
+  (`CONFIG_TINYLINK_STREAM_IDLE_TIMEOUT_S`), then the reconnect backoff:
+  on the DERP-only path the tunnel is down for all of it (1.4.19 soak:
+  about 3 min without the tunnel, twice; the blackhole A/B of 1.4.20:
+  119–120 s to the close). The RX-stale rekey notices at 30 s and its
+  INITs go unanswered through the same relay; it could tell the
+  supervisor to try a fresh connection sooner.
+- **The control connection still closes the old way** (no
+  `SO_LINGER {1, 0}`, 1.4.20 did the relay's): closed dead with data
+  unacknowledged, its PCB retransmits until `TCP_MAXRTX` (19 min at the
+  1.5-s RTO floor, over an hour seen on the relay). It mostly receives,
+  so what is left is a FIN or one request, not a send buffer of frames.
+  Before applying the option there, check that nothing written right
+  before `conn_teardown` must still arrive.
 - **Warm start, second iteration.** On the sensor (1.4.0, 7 warm boots)
   got-ip → session up was median 1.55 s / mean 2.34 s, against
   2.17–2.20 / 2.49–2.74 s for 18 cold boots. In 4 of 7 the peer answered
@@ -155,7 +169,13 @@ the sensor logs in CHANGELOG.md.
     `Hostinfo.Services` change on every restart; this device's
     peer-visible Hostinfo is its name and OS, which never change) or
     when the peer itself reconnects to control — the collector restarts
-    nightly. Until it is known, the probe in `wg_netif` carries the
+    nightly. First evidence for the second half (same night): the
+    workstation read `Cap: 152` at its first poll after its own
+    tailscaled had lost and reopened the map stream, more than two
+    hours after the sensor began advertising 152; the collector, whose
+    stream stayed up,
+    was still answering only the classical handshake 4 h in. Until the
+    collector's side is seen, the probe in `wg_netif` carries the
     pair on the classical handshake and turns it hybrid at the first
     rekey after the peer is told. If the guess holds, a peer-visible
     field that changes with the firmware (a `Services` entry for the

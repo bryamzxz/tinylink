@@ -72,8 +72,8 @@ static void derp_wl_feed(void)
  * (ESP-IDF's lwipopts.h) lwIP aborts a send blocked on it with ERR_CLSD
  * and wakes a blocked recv; later I/O fails at once. The fd stays
  * allocated until esp_tls_conn_destroy closes it, so it cannot be reused
- * meanwhile. Same TCP close as that close() would do (tcp_close: a FIN
- * after the queued data, an RST with unread data). */
+ * meanwhile. Same TCP close as that close() would do: an RST when data
+ * is still queued (set_abort_on_close) or unread, a FIN otherwise. */
 static void derp_wl_cut(void *io)
 {
     int fd = -1;
@@ -92,6 +92,11 @@ static __attribute__((noinline)) void derp_wl_overdue(uint32_t waited_ms)
 /* select() for the writability check; the host test's fake conns answer. */
 #ifndef DERP_SELECT
 #define DERP_SELECT select
+#endif
+
+/* setsockopt for SO_LINGER; the host test records what a conn asks for. */
+#ifndef DERP_SETSOCKOPT
+#define DERP_SETSOCKOPT setsockopt
 #endif
 
 /* TLS session of the last DERP connect (round 1.3.5, D9; tls_resume.h),
@@ -210,6 +215,40 @@ static void set_tcp_nodelay(esp_tls_t *tls)
     if (esp_tls_get_conn_sockfd(tls, &fd) != ESP_OK || fd < 0 ||
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) != 0) {
         ESP_LOGW(TAG, "TCP_NODELAY not set (fd=%d)", fd);
+    }
+}
+
+/* A conn that dies with frames queued does not keep them (1.4.20). The
+ * supervisor closes a DERP conn when the relay stops answering, and what
+ * the relay never acknowledged is then still in lwIP's send queue: a
+ * plain close keeps the PCB and that queue, retransmitting, until
+ * TCP_MAXRTX gives up — 12 retransmissions, about 767 × the RTO the conn
+ * had when it died, 19 min at lwIP's 1.5-s floor. Up to the send buffer,
+ * 5 760 B: 8.0–8.2 KB of heap on QEMU with the link blackholed, 9.4–9.5
+ * KB on the sensor (2026-12-10: two relay conns died 21 min apart, each
+ * block came back 66 and 77 min after its close), one block per conn
+ * that dies this way.
+ * With SO_LINGER {1, 0} the close — esp_tls_conn_destroy's, or
+ * derp_wl_cut's shutdown before it — aborts the PCB instead when, and
+ * only when, data is still unsent or unacknowledged: the heap is back
+ * when the call returns, the relay gets an RST. A conn closed with
+ * everything acknowledged still ends with a FIN (esp-tls sends no
+ * close_notify). What is dropped was on its way through a relay that
+ * had stopped answering; on a deliberate relay switch a frame written
+ * within the last round trip can go with it, and the tunnel treats it
+ * as any lost packet. Set after the TLS handshake, where esp-tls first
+ * hands out the socket: a handshake that dies still lingers with the
+ * client's last flight, and a conn that dies with nothing queued with
+ * its FIN — a PCB and one segment each.
+ * Needs CONFIG_LWIP_SO_LINGER; a failure leaves the old close, so it is
+ * logged and ignored. */
+static void set_abort_on_close(esp_tls_t *tls)
+{
+    int fd = -1;
+    const struct linger lg = { .l_onoff = 1, .l_linger = 0 };
+    if (esp_tls_get_conn_sockfd(tls, &fd) != ESP_OK || fd < 0 ||
+        DERP_SETSOCKOPT(fd, SOL_SOCKET, SO_LINGER, &lg, sizeof(lg)) != 0) {
+        ESP_LOGW(TAG, "SO_LINGER not set (fd=%d): a dead conn keeps its send queue", fd);
     }
 }
 
@@ -462,6 +501,7 @@ static esp_err_t connect_on(derp_client_t *out, const char *server_host, uint16_
         return ESP_FAIL;
     }
     set_tcp_nodelay(out->tls);
+    set_abort_on_close(out->tls);
     ESP_LOGI(TAG, "TLS up to %s:%u %s (%s handshake, %s offer, %u ms), sending HTTP upgrade",
              server_host, (unsigned)port, via,
              res == TLS_RESUME_RESUMED ? "resumed" : "full", tls_offer_str(offer),

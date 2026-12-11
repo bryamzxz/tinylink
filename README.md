@@ -5,7 +5,7 @@
 **A clean-room, single-peer Tailscale-compatible node for the bare ESP32 — no PSRAM, ~741 KiB of flash, pure C.**
 
 [![CI](https://github.com/bryamzxz/tinylink/actions/workflows/build.yml/badge.svg)](https://github.com/bryamzxz/tinylink/actions/workflows/build.yml)
-[![Firmware](https://img.shields.io/badge/firmware-1.4.19-green)](CHANGELOG.md)
+[![Firmware](https://img.shields.io/badge/firmware-1.4.20-green)](CHANGELOG.md)
 [![Target](https://img.shields.io/badge/target-ESP32--WROOM%20(no%20PSRAM)-orange)](#hardware)
 [![Framework](https://img.shields.io/badge/ESP--IDF-v5.5-e7352c)](docs/BUILDING.md)
 [![Host tests](https://img.shields.io/badge/host%20KATs-546%20%C2%B7%200%20fail-brightgreen)](#testing)
@@ -52,7 +52,7 @@ the tunnel — 24/7, on a 4 MB module with 520 KiB of SRAM.
   in-place re-register on server-side node loss, `esp_restart()` wedge
   last-resort. A control-plane change is a blip, not a brick.
 - **Audited, tested, measured** — three security-audit rounds closed,
-  3 061 host checks (known-answer vectors lifted from upstream and NIST,
+  3 070 host checks (known-answer vectors lifted from upstream and NIST,
   interop against nghttp2 / Go HTTP/2 and the unmodified wireguard-go
   responder, simulations of the data-plane timers),
   multi-hour hardware soaks behind every riskier change, per-PR

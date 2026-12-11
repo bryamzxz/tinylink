@@ -39,6 +39,77 @@ below says what ran on the host, in QEMU and on the sensor.
 
 <!-- 1.4.x entries: newest first -->
 
+#### 1.4.20 — a relay connection that dies no longer keeps its send queue
+
+- **Found in the 1.4.19 soak** (2026-12-10, sensor, 4 h 22 min, no panic
+  or reset, 127 rekeys): the relay went silent twice, 21 min apart. Each
+  time the supervisor closed the connection and logged in again, and
+  each time 9.4–9.5 KB of heap did not come back with the close: 147.3
+  → 137.7 → 128.4 KB free. The two blocks returned by themselves 66 and
+  77 min after their closes.
+- **Cause, reproduced**: frames the relay never acknowledged are still
+  in lwIP's send queue when the connection is closed, and a plain close
+  keeps the PCB retransmitting them until `TCP_MAXRTX`. On Espressif's
+  QEMU (open_eth, the firmware's lwIP options, every frame dropped at
+  the netif to make the blackhole) a socket closed with a full send
+  buffer, 5 760 B, held 8.0–8.2 KB for as long as the link stayed dead;
+  left alone it was let go between 1 140 and 1 170 s — the 12
+  retransmissions at lwIP's 1.5-s RTO floor (767 × RTO). The sensor's
+  66 and 77 min are the same count from the RTO a degrading link had
+  left behind.
+- **Fix** (`derp_client.c` `set_abort_on_close`, `CONFIG_LWIP_SO_LINGER`):
+  the relay socket gets `SO_LINGER {1, 0}` right after the TLS
+  handshake. Closed with data still unsent or unacknowledged, lwIP
+  aborts the PCB — the queue is freed before the call returns, the
+  relay gets an RST. Closed with everything acknowledged it still ends
+  with a FIN: esp-tls sends no close_notify, so a healthy close has
+  nothing in flight unless a frame was written within the last round
+  trip (a deliberate relay switch can lose that one frame, as any
+  packet).
+- **A/B on the sensor**, two scratch images that drop everything to and
+  from the relay's address for 260 s (the relay was declared dead 119
+  and 120 s in; `~/tinylink-backups` `bhtestA_*`, `bhtestB_*`):
+
+  | free heap                           | old close | `SO_LINGER {1, 0}` |
+  |-------------------------------------|-----------|--------------------|
+  | before the close                    | 129.8 KB  | 131.4 KB           |
+  | after it (TLS context gone)         | 135.8 KB  | 150.1 KB           |
+  | rest of the outage, between retries | 136.0–136.2 KB | 150.1–150.5 KB |
+  | 5 s after the link came back        | 150.3 KB  | 150.3 KB           |
+
+  14.2 KB held by the dead connection before, nothing after. The tunnel
+  was back 14 and 24 s after the link (relay login backoff, then the
+  handshake).
+- **Independent review** of the change against lwIP's source (ESP-IDF
+  v5.5.6: `api_msg.c`, `sockets.c`, `tcp.c`), esp-tls and the mbedTLS
+  port: **no high or medium finding.** The abort is taken only with
+  data left, after the netconn has detached its callbacks; close never
+  blocks or fails with linger 0; a writer blocked on another task is
+  completed with an error before the abort (run on QEMU: `send` returns
+  ENOTCONN within 1 ms, with and without the option); every relay
+  close already was a shutdown followed by a close (`mbedtls_net_free`).
+  What still lingers, by design: a connection that dies with nothing
+  queued keeps its PCB and FIN, a TLS handshake that dies its last
+  flight — a segment each.
+- **Not changed**: the control connection. It mostly receives; a dead
+  one leaves a FIN or one request behind (`docs/BACKLOG.md`).
+- **Measured**: image 770 560 B (+400), no RAM. Host suite 3 075 checks
+  locally, 3 070 on CI (+9: every relay connect asks for the option
+  once, `{1, 0}`, before the first byte of the login is read, and a
+  reconnect asks again); CI floor 3 070. A build tree whose `sdkconfig`
+  predates this release keeps the old close and says so with a warning
+  at every relay connect: delete the `sdkconfig` or set
+  `CONFIG_LWIP_SO_LINGER=y`.
+- **Also seen in that soak**: a v1.106 workstation on the tailnet read
+  `Cap: 152` for the sensor at the first poll after its own tailscaled
+  reopened the map stream (12 min of control timeouts, a new stream at
+  22:12:24, more than two hours after the sensor began advertising
+  152). The
+  collector, whose stream had stayed up, still answered only the
+  classical handshake 4 h in. While the two netmaps disagree, the probe
+  costs a recovery 6–20 s once the relay is back (the classical INIT is
+  the third of a burst).
+
 #### 1.4.19 — capver 152: the device asks for the hybrid handshake, and probes when the netmaps disagree
 
 - **`TINYLINK_CAPVER` 148 → 152** (= Tailscale v1.106). Steps 149–151
