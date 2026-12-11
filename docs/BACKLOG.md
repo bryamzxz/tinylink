@@ -158,29 +158,22 @@ the sensor logs in CHANGELOG.md.
       (measured residue in `crypto/keccak.h`, `SECURITY-MODEL.md`): one
       zeroing of the handshake's stack depth per handshake; today no
       crypto in the tree does it.
-  - **When does control tell the peers a node's new capver?** Not in
-    the first 35 minutes (2026-12-10, Tailscale's control, the sensor's
-    148 → 152: a v1.106 workstation on the tailnet kept reading
-    `Cap: 148` for it while its own session with the same collector was
-    `hybrid-pq`). The MapRequests carry 152 (lite and stream, HTTP 200)
-    and upstream's own test server takes `Cap` from exactly those. A
-    guess to test: `Cap` reaches a peer only inside a full node, i.e.
-    when something peer-visible changes (for a real client its
-    `Hostinfo.Services` change on every restart; this device's
-    peer-visible Hostinfo is its name and OS, which never change) or
-    when the peer itself reconnects to control — the collector restarts
-    nightly. First evidence for the second half (same night): the
-    workstation read `Cap: 152` at its first poll after its own
-    tailscaled had lost and reopened the map stream, more than two
-    hours after the sensor began advertising 152; the collector, whose
-    stream stayed up,
-    was still answering only the classical handshake 4 h in. Until the
-    collector's side is seen, the probe in `wg_netif` carries the
-    pair on the classical handshake and turns it hybrid at the first
-    rekey after the peer is told. If the guess holds, a peer-visible
-    field that changes with the firmware (a `Services` entry for the
-    `/stats` responder, say) would tell the peers at once: owner
-    decision, it changes what the tailnet sees of the node.
+  - **Control tells a peer a node's new capver when that peer reopens
+    its own map stream, not before** (2026-12-10/11, Tailscale's
+    control, the sensor's 148 → 152). The MapRequests carried 152 from
+    the first boot (lite and stream, HTTP 200). A v1.106 workstation on
+    the tailnet kept reading `Cap: 148` for the sensor for over two
+    hours and read 152 at its first poll after its tailscaled had lost
+    and reopened the stream; the collector answered only the classical
+    handshake for six hours and the hybrid one in 0.44 s on its return
+    from the nightly restart. In between the probe in `wg_netif` held
+    the pair on the classical handshake (5 s late at every rekey, the
+    third INIT of a cold burst). With a peer that never reconnects the
+    window does not close. A peer-visible field that changes with the
+    firmware (a `Hostinfo.Services` entry for the `/stats` responder,
+    say — a real client's `Services` change at every restart) would
+    probably make control send the peers a full node at once: untested,
+    and an owner decision, it changes what the tailnet sees of the node.
   - **A 4.3-s stall inside the initial netmap body**, once (first boot
     at capver 152, 27.6 KB body, stalled at 20 KB; 1.0 s in the three
     boots after it and in the 148 boots). Not reproduced; the body

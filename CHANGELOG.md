@@ -109,6 +109,17 @@ below says what ran on the host, in QEMU and on the sensor.
   classical handshake 4 h in. While the two netmaps disagree, the probe
   costs a recovery 6–20 s once the relay is back (the classical INIT is
   the third of a burst).
+- **First `[hybrid-pq]` session on the sensor**, 46 min into this
+  version's soak (2026-12-11 02:06, six hours after the sensor began
+  advertising 152): the collector went silent for its nightly restart,
+  the device kept alternating the two kinds every 5 s (11 INITs, 55 s),
+  and the first hybrid INIT after the collector was back was answered
+  in 0.44 s through the relay. From there the kind is confirmed: the
+  next four rekeys were hybrid on the first INIT, answered in 50–70 ms
+  on the direct path (the 1 348-B INIT and 1 196-B response as single
+  UDP datagrams), with no probe line. So control hands a peer the new
+  capver when that peer reopens its own map stream — the workstation's
+  reconnect and the collector's restart — and not before.
 
 #### 1.4.19 — capver 152: the device asks for the hybrid handshake, and probes when the netmaps disagree
 

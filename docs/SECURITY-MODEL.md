@@ -221,7 +221,11 @@ not what the advisory is about.
   rule, for the device by probe — and such sessions are exposed like
   any classical one. Each rekey (2 minutes) asks for the hybrid
   handshake first, so the exposure ends with the first rekey after the
-  peer is told.
+  peer is told. Control tells a peer when the peer reopens its own map
+  stream: on the sensor's bump (2026-12-10) the collector took six
+  hours, until its nightly restart, and answered the hybrid handshake
+  0.44 s after it was back; a peer that never reconnects keeps the pair
+  classical (`docs/BACKLOG.md`).
 - *headscale before 0.29.8* sends the viewer's capver as every peer's
   `Cap` (fixed by `ca934617`): a capver-152 tinylink there asks peers
   that cannot answer it for the hybrid handshake first, at every

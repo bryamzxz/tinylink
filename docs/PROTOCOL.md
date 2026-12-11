@@ -287,7 +287,9 @@ has completed with this peer, some attempts speak the other kind:
 A rekey asks for the netmap's kind first, so a pair held classical by a
 lagging netmap turns hybrid at the first rekey after the peer is told
 (≤ 2 minutes), and until then every rekey completes 5 s late on the old
-keys. Once a handshake of the netmap's kind completes, that kind is
+keys. Tailscale's control tells a peer when the peer reopens its own map
+stream (measured on the sensor's bump: six hours, until the collector's
+nightly restart). Once a handshake of the netmap's kind completes, that kind is
 confirmed and is the only one sent, as upstream; the confirmation is
 withdrawn at start, on a rule change, on a new peer key and when a cold
 burst exhausts its budget (it survives a rekey that gives up: after a
