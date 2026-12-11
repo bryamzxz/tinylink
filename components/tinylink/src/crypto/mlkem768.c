@@ -230,10 +230,18 @@ static void basemul_acc_packed(int16_t acc[MLKEM768_N], const uint8_t a[POLY_BYT
 }
 
 /* acc += SampleNTT(rho || x || y) ∘ b (Algorithm 7 fused with
- * Algorithm 11). The SHAKE128 output is read in place, three bytes at a
- * time (168 = 56 · 3, so a triple never straddles a block); the sampled
- * coefficients go into the product as soon as a pair is complete, so the
- * matrix entry is never stored. Branches on the public rho only. */
+ * Algorithm 11). The SHAKE128 output is read in place from the state's
+ * aligned words, 12 bytes (4 of Algorithm 7's triples, 8 candidates) at a
+ * time: 168 = 14 · 12, so a group never straddles a block, and every
+ * candidate is one or two constant extracts. Accepted candidates are
+ * appended without a branch (the index advances by d < q) and leave in
+ * fours — two base-case pairs sharing zeta_64+k with gamma = +zeta, -zeta
+ * — so no sign or table index is computed per pair; up to three carry
+ * over to the next group. The matrix entry is never stored. Candidates
+ * past the 256th are dropped, as in Algorithm 7. Data-dependent work on
+ * the public rho only: the number of blocks (3 with probability 0.9917,
+ * 4 with 0.0083, 5 with 2^-105, more with 2^-261 — exact binomial tails)
+ * and the quad loop's trip counts. */
 static void stream_mul_acc(keccak_ctx_t *xof, int16_t acc[MLKEM768_N],
                            const uint8_t rho[32], uint8_t x, uint8_t y,
                            const int16_t b[MLKEM768_N])
@@ -244,34 +252,42 @@ static void stream_mul_acc(keccak_ctx_t *xof, int16_t acc[MLKEM768_N],
     keccak_absorb(xof, idx, 2);
     shake_finalize(xof);
 
-    unsigned pos = 0, i = 0, have = 0;
-    int16_t a0 = 0;
+    const int16_t *zp = zetas + 64;
+    const int32_t *zqp = zetas_q32 + 64;
+    int16_t *const acc_end = acc + MLKEM768_N;
+    int32_t c[11];
+    unsigned n = 0;
     for (;;) {
-        if (pos == SHAKE128_RATE) {
-            keccak_f1600(&xof->s);
-            pos = 0;
-        }
-        const uint8_t *p = xof->s.b + pos;
-        pos += 3;
-        const uint16_t d[2] = {
-            (uint16_t)(p[0] | ((p[1] & 0x0f) << 8)),
-            (uint16_t)((p[1] >> 4) | (p[2] << 4)),
-        };
-        for (unsigned t = 0; t < 2; t++) {
-            if (d[t] < Q) {
-                if (!have) {
-                    a0 = (int16_t)d[t];
-                    have = 1;
-                } else {
-                    basemul_acc(acc + 2 * i, a0, d[t], b[2 * i], b[2 * i + 1],
-                                zetas[64 + (i >> 1)], zetas_q32[64 + (i >> 1)], (int)(i & 1));
-                    have = 0;
-                    if (++i == MLKEM768_N / 2) {
-                        return;
-                    }
+        const uint32_t *w = xof->s.w;
+        for (unsigned g = 0; g < SHAKE128_RATE / 12; g++, w += 3) {
+            const uint32_t w0 = w[0], w1 = w[1], w2 = w[2];
+#define TAKE(v) do { const uint32_t _d = (v); c[n] = (int32_t)_d; n += (_d - Q) >> 31; } while (0)
+            TAKE(w0 & 0xfff);
+            TAKE((w0 >> 12) & 0xfff);
+            TAKE((w0 >> 24) | ((w1 & 0xf) << 8));
+            TAKE((w1 >> 4) & 0xfff);
+            TAKE((w1 >> 16) & 0xfff);
+            TAKE((w1 >> 28) | ((w2 & 0xff) << 4));
+            TAKE((w2 >> 8) & 0xfff);
+            TAKE(w2 >> 20);
+#undef TAKE
+            unsigned k = 0;
+            for (; k + 4 <= n; k += 4) {
+                const int32_t z = *zp++, zq = *zqp++;
+                basemul_acc(acc, c[k], c[k + 1], b[0], b[1], z, zq, 0);
+                basemul_acc(acc + 2, c[k + 2], c[k + 3], b[2], b[3], z, zq, 1);
+                acc += 4;
+                b += 4;
+                if (acc == acc_end) {
+                    return;
                 }
             }
+            n -= k;
+            c[0] = c[k];   /* carry the remainder (garbage past n is harmless) */
+            c[1] = c[k + 1];
+            c[2] = c[k + 2];
         }
+        keccak_f1600(&xof->s);
     }
 }
 

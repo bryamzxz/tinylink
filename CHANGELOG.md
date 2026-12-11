@@ -39,6 +39,21 @@ below says what ran on the host, in QEMU and on the sensor.
 
 <!-- 1.4.x entries: newest first -->
 
+#### 1.4.11 — ML-KEM: the matrix sampler four coefficients at a time
+
+- The fused SampleNTT × base-multiplication loop spent ~93 instructions
+  per coefficient pair outside Keccak. Each 12-byte group of the
+  SHAKE128 rate is now three aligned state words (168 = 14 · 12, never
+  across a block), its 8 candidates are constant extracts, accepted
+  ones are appended without a branch and leave four at a time — two
+  base-case pairs sharing ζ with γ = +ζ, −ζ, so no sign or table index
+  is computed per pair. Same candidates in the same order as
+  Algorithm 7.
+- **Measured (QEMU, relative):** one matrix entry 52 913 → 50 246;
+  keygen 837 325 → 813 346; decaps 1 010 054 → 986 079; stack 436 /
+  456 → 484 / 504 B (the candidate window, public data); flash 6 962 →
+  7 106 B. A pair version with a run-time sign measured 51 196.
+
 #### 1.4.10 — ML-KEM: CBD₂ from the sponge's words
 
 - `SamplePolyCBD_2` took 14 instructions per coefficient (bytes
