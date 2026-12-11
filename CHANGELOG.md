@@ -39,6 +39,20 @@ below says what ran on the host, in QEMU and on the sensor.
 
 <!-- 1.4.x entries: newest first -->
 
+#### 1.4.8 — Keccak: lane complementing
+
+- Xtensa has no and-not, so χ's `x ^ (~y & z)` cost a NOT on each of
+  the 50 words of a round. Holding lanes {1, 2, 8, 12, 17, 20}
+  complemented during the permutation turns four of the five outputs of
+  each plane into `x ^ (y & z)` or `x ^ (y | z)`; one NOT per plane
+  half remains (the five outputs of a row form an odd cycle). The masks
+  were re-derived for the plane-at-a-time layout and checked against
+  the plain round on random states. The state the sponge sees is
+  unchanged.
+- **Measured (QEMU, relative):** Keccak-f[1600] 14 121 → **13 667**;
+  keygen 936 808 → 917 242; decaps 1 213 033 → 1 193 013; stack +16 B;
+  flash 6 783 → 6 796 B.
+
 #### 1.4.7 — Keccak-f[1600] on 32-bit halves with `SRC` rotates
 
 - Keccak was ~83 % of ML-KEM-768 on the baseline. The permutation now

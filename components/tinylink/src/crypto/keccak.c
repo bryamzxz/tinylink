@@ -52,8 +52,8 @@
  * code; with the parities as a 10-trip `loop` 14 842 / 1 460 B; two
  * rounds per iteration (every index constant, looped parities) 14 817 /
  * 2 912 B — 25 instructions for 1.4 KiB, not taken.
- * chi is written as x ^ ((y | z) ^ y) = x ^ (~y & z): Xtensa has no
- * and-not, and this form needs no all-ones register. */
+ * Xtensa has no and-not, so chi's x ^ (~y & z) costs a NOT; lane
+ * complementing (below) leaves one NOT per plane. */
 
 #if defined(__XTENSA__)
 #define ROL64(olo, ohi, lo, hi, n) do {                                       \
@@ -86,27 +86,35 @@
         }                                                                     \
     } while (0)
 
-#define CHI(x, y, z) ((x) ^ (((y) | (z)) ^ (y)))
+/* chi with lane complementing: inputs b and output stored XOR-ed with the
+ * masks M(f) (f = 1: the lane is held complemented); with constant f the
+ * compiler folds the masks into the and / or form below (see the table
+ * above ROUND). */
+#define M(f) ((f) ? 0xffffffffu : 0u)
+#define CHI(x, fx, y, fy, z, fz, g) \
+    ((x) ^ M(fx) ^ (~((y) ^ M(fy)) & ((z) ^ M(fz))) ^ M(g))
 
 /* Output plane Y of T from the five source lanes (s_X, rho[s_X]),
- * X = 0..4: s_X = (X + 3Y) mod 5 + 5X (FIPS 202 §3.2.3). */
-#define PLANE(S, T, Y, s0, r0, s1, r1, s2, r2, s3, r3, s4, r4, ilo, ihi) do { \
+ * X = 0..4: s_X = (X + 3Y) mod 5 + 5X (FIPS 202 §3.2.3); f_X: B lane X is
+ * held complemented, g_X: output lane X + 5Y is. */
+#define PLANE(S, T, Y, s0, r0, s1, r1, s2, r2, s3, r3, s4, r4,               \
+              f0, f1, f2, f3, f4, g0, g1, g2, g3, g4, ilo, ihi) do {           \
         uint32_t b0l, b0h, b1l, b1h, b2l, b2h, b3l, b3h, b4l, b4h;            \
         LANE(b0l, b0h, S, s0, r0);                                            \
         LANE(b1l, b1h, S, s1, r1);                                            \
         LANE(b2l, b2h, S, s2, r2);                                            \
-        (T)[10 * (Y) + 0] = CHI(b0l, b1l, b2l) ^ (ilo);                       \
-        (T)[10 * (Y) + 1] = CHI(b0h, b1h, b2h) ^ (ihi);                       \
+        (T)[10 * (Y) + 0] = CHI(b0l, f0, b1l, f1, b2l, f2, g0) ^ (ilo);       \
+        (T)[10 * (Y) + 1] = CHI(b0h, f0, b1h, f1, b2h, f2, g0) ^ (ihi);       \
         LANE(b3l, b3h, S, s3, r3);                                            \
-        (T)[10 * (Y) + 2] = CHI(b1l, b2l, b3l);                               \
-        (T)[10 * (Y) + 3] = CHI(b1h, b2h, b3h);                               \
+        (T)[10 * (Y) + 2] = CHI(b1l, f1, b2l, f2, b3l, f3, g1);               \
+        (T)[10 * (Y) + 3] = CHI(b1h, f1, b2h, f2, b3h, f3, g1);               \
         LANE(b4l, b4h, S, s4, r4);                                            \
-        (T)[10 * (Y) + 4] = CHI(b2l, b3l, b4l);                               \
-        (T)[10 * (Y) + 5] = CHI(b2h, b3h, b4h);                               \
-        (T)[10 * (Y) + 6] = CHI(b3l, b4l, b0l);                               \
-        (T)[10 * (Y) + 7] = CHI(b3h, b4h, b0h);                               \
-        (T)[10 * (Y) + 8] = CHI(b4l, b0l, b1l);                               \
-        (T)[10 * (Y) + 9] = CHI(b4h, b0h, b1h);                               \
+        (T)[10 * (Y) + 4] = CHI(b2l, f2, b3l, f3, b4l, f4, g2);               \
+        (T)[10 * (Y) + 5] = CHI(b2h, f2, b3h, f3, b4h, f4, g2);               \
+        (T)[10 * (Y) + 6] = CHI(b3l, f3, b4l, f4, b0l, f0, g3);               \
+        (T)[10 * (Y) + 7] = CHI(b3h, f3, b4h, f4, b0h, f0, g3);               \
+        (T)[10 * (Y) + 8] = CHI(b4l, f4, b0l, f0, b1l, f1, g4);               \
+        (T)[10 * (Y) + 9] = CHI(b4h, f4, b0h, f0, b1h, f1, g4);               \
     } while (0)
 
 /* D[x] = C[x-1] ^ rol(C[x+1], 1), from c[] into d[]. */
@@ -120,19 +128,46 @@
 #define COL(S, w) ((S)[w] ^ (S)[(w) + 10] ^ (S)[(w) + 20] ^ (S)[(w) + 30] ^ (S)[(w) + 40])
 
 /* One round S -> T with round constant (ilo, ihi); rho offsets are FIPS
- * 202 Table 2, the pi map the sources listed per plane. */
+ * 202 Table 2, the pi map the sources listed per plane.
+ *
+ * Lane complementing (the "Bebigokimisa" idea of the Keccak team's
+ * implementation overview, derived again for this layout): lanes P =
+ * {1, 2, 8, 12, 17, 20} are held complemented during the permutation.
+ * The stored column parities are then complemented on columns 0..3 (an
+ * odd number of P lanes each), so the stored D is complemented for x = 0
+ * and 3, and B lane s is held complemented iff [s in P] xor [s mod 5 in
+ * {0, 3}] — the f flags below; g marks the output lanes in P. With those
+ * constant masks the chi of four of the five lanes of every plane folds
+ * to x ^ (y & z) or x ^ (y | z) (2 instructions, was 3) and one needs a
+ * NOT. Checked against the plain round on random states in Python before
+ * it was written, and by every KAT of test_keccak. */
 #define ROUND(S, T, ilo, ihi) do {                                            \
         _Pragma("GCC unroll 10")                                              \
         for (int _w = 0; _w < 10; _w++) {                                     \
             c[_w] = COL(S, _w);                                               \
         }                                                                     \
         THETA_D(0); THETA_D(1); THETA_D(2); THETA_D(3); THETA_D(4);           \
-        PLANE(S, T, 0,  0,  0,  6, 44, 12, 43, 18, 21, 24, 14, ilo, ihi);    \
-        PLANE(S, T, 1,  3, 28,  9, 20, 10,  3, 16, 45, 22, 61, 0, 0);        \
-        PLANE(S, T, 2,  1,  1,  7,  6, 13, 25, 19,  8, 20, 18, 0, 0);        \
-        PLANE(S, T, 3,  4, 27,  5, 36, 11, 10, 17, 15, 23, 56, 0, 0);        \
-        PLANE(S, T, 4,  2, 62,  8, 55, 14, 39, 15, 41, 21,  2, 0, 0);        \
+        PLANE(S, T, 0,  0,  0,  6, 44, 12, 43, 18, 21, 24, 14,               \
+              1, 0, 1, 1, 0,  0, 1, 1, 0, 0,  ilo, ihi);                     \
+        PLANE(S, T, 1,  3, 28,  9, 20, 10,  3, 16, 45, 22, 61,               \
+              1, 0, 1, 0, 0,  0, 0, 0, 1, 0,  0, 0);                         \
+        PLANE(S, T, 2,  1,  1,  7,  6, 13, 25, 19,  8, 20, 18,               \
+              1, 0, 1, 0, 0,  0, 0, 1, 0, 0,  0, 0);                         \
+        PLANE(S, T, 3,  4, 27,  5, 36, 11, 10, 17, 15, 23, 56,               \
+              0, 1, 0, 1, 1,  0, 0, 1, 0, 0,  0, 0);                         \
+        PLANE(S, T, 4,  2, 62,  8, 55, 14, 39, 15, 41, 21,  2,               \
+              1, 0, 0, 1, 0,  1, 0, 0, 0, 0,  0, 0);                         \
     } while (0)
+
+/* Complement the P lanes in place (entry and exit of the permutation). */
+static inline void complement_p(uint32_t *w)
+{
+    static const uint8_t p[6] = { 1, 2, 8, 12, 17, 20 };
+    for (int i = 0; i < 6; i++) {
+        w[2 * p[i]] = ~w[2 * p[i]];
+        w[2 * p[i] + 1] = ~w[2 * p[i] + 1];
+    }
+}
 
 /* RC[ir] as (low, high) 32-bit halves. */
 static const uint32_t keccak_rc32[48] = {
@@ -165,6 +200,8 @@ void keccak_f1600(keccak_state_t *s)
     uint32_t *src = s->w, *dst = e;
     const uint32_t *rc = keccak_rc32;
 
+    complement_p(s->w);
+
     for (int i = 0; i < 24; i++, rc += 2) {
         /* The state lives in memory: without this barrier GCC promotes
          * the words of both buffers to pseudo-registers across iterations
@@ -176,6 +213,7 @@ void keccak_f1600(keccak_state_t *s)
         dst = t;
     }
     /* 24 rounds: the last one wrote s->w. */
+    complement_p(s->w);
     tl_secure_zero(e, sizeof(e));
     tl_secure_zero(c, sizeof(c));
     tl_secure_zero(d, sizeof(d));
