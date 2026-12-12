@@ -45,6 +45,8 @@ idf_component_register(
         "src/crypto/poly1305_donna.c"
         "src/crypto/chacha20poly1305.c"
         "src/crypto/secure_zero.c"
+        "src/crypto/keccak.c"
+        "src/crypto/mlkem768.c"
         "src/tinylink_bench.c"
         "src/tinylink_bench_tls.c"
         "src/tl_time.c"
@@ -73,7 +75,9 @@ idf_component_register(
 #  - crypto/*: the IRAM AEAD (every WG packet and Noise record), X25519
 #    (WG / DISCO / Noise handshakes, 2.4 M instructions each since 1.3.3,
 #    20 ms under donna), BLAKE2s + HKDF, XSalsa20 + NaCl box (DISCO, DERP
-#    login);
+#    login); Keccak + ML-KEM-768 (the hybrid handshake's keygen + decaps,
+#    millions of instructions each, Keccak-bound — instruction counts at
+#    -Os and -O2 in the commits that added and tuned them);
 #  - the WireGuard data plane and handshake: wg_netif, wg_lwip,
 #    wg_transport, wg_demux (per packet), wg_handshake, wg_proto;
 #  - DISCO (disco, disco_handler, disco_prober — on wg_rx) and the DERP
@@ -106,6 +110,8 @@ set_property(SOURCE
         "src/crypto/poly1305_donna.c"
         "src/crypto/chacha20poly1305.c"
         "src/crypto/secure_zero.c"
+        "src/crypto/keccak.c"
+        "src/crypto/mlkem768.c"
         "src/wg_netif.c"
         "src/wg_lwip.c"
         "src/wg_transport.c"
@@ -137,6 +143,13 @@ target_link_libraries(${COMPONENT_LIB} INTERFACE "-u _printf_float" "-u _scanf_f
 if(CONFIG_TINYLINK_TLS_X25519_INTREE)
     target_link_libraries(${COMPONENT_LIB} INTERFACE
         "-Wl,--wrap=mbedtls_ecp_mul_restartable" "-u __wrap_mbedtls_ecp_mul_restartable")
+endif()
+
+# CONFIG_TINYLINK_BENCH_MLKEM times encaps too, which the firmware itself
+# does not use (crypto/mlkem768.h: only under MLKEM768_WITH_ENCAPS).
+if(CONFIG_TINYLINK_BENCH_MLKEM)
+    set_property(SOURCE "src/crypto/mlkem768.c" "src/tinylink_bench.c"
+        APPEND PROPERTY COMPILE_DEFINITIONS MLKEM768_WITH_ENCAPS)
 endif()
 
 # Build epoch for tl_time.c's clock floor (see tl_time.h). Evaluated at

@@ -447,6 +447,14 @@ CONFIG_LWIP_DHCP_RESTORE_LAST_IP=y
 # per TCP connection.
 CONFIG_LWIP_TCP_SACK_OUT=y
 CONFIG_LWIP_TCP_MSS=1440
+# SO_LINGER (1.4.20), for the DERP conn's {1, 0}: closed with data still
+# unacknowledged — the relay went silent — its PCB is aborted instead of
+# left retransmitting the send queue until TCP_MAXRTX: 9.4–9.5 KB of
+# heap held 66 and 77 min per dead conn on the sensor (derp_client.c,
+# set_abort_on_close). Off — or in a build tree whose sdkconfig predates
+# this line — the setsockopt fails, a warning says so at every relay
+# connect, and the old close stays. +400 B of image, no RAM.
+CONFIG_LWIP_SO_LINGER=y
 # Pin lwIP tcpip_thread to CPU0 (same core as WiFi MAC) for cache
 # locality with the WiFi driver's RX path. IDF default is NO_AFFINITY,
 # which lets the scheduler bounce the task between cores under load

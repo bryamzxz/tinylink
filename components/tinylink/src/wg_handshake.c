@@ -9,8 +9,15 @@
 #include "crypto/chacha20poly1305.h"
 #include "crypto/curve25519.h"
 #include "crypto/hkdf_blake2s.h"
+#include "crypto/mlkem768.h"
 #include "crypto/secure_zero.h"
 #include "wg_proto.h"
+
+#ifdef ESP_PLATFORM
+#include "esp_random.h"
+#else
+extern void esp_fill_random(void *buf, size_t len);
+#endif
 
 /* Build the 12-byte AEAD nonce used during handshake. WG handshake
  * payloads always use counter=0; the 12-byte nonce is then 4 zero
@@ -88,37 +95,71 @@ int wg_handshake_init(struct wg_handshake_state *st,
     return 0;
 }
 
-int wg_handshake_create_initiation(struct wg_handshake_state *st,
-                                   uint32_t local_index,
-                                   struct wg_msg_initiation *msg)
+/* Both INIT layouts through one builder. The hybrid message is the
+ * classical one with the sealed ML-KEM-768 encapsulation key inserted
+ * after the ephemeral, so every later field sits kem_len bytes further
+ * (the _Static_asserts below pin that to the packed structs). */
+_Static_assert(offsetof(struct wg_msg_initiation_hybrid, encrypted_kem) ==
+               offsetof(struct wg_msg_initiation, encrypted_static),
+               "the sealed KEM key starts where the classical static does");
+_Static_assert(offsetof(struct wg_msg_initiation_hybrid, encrypted_static) ==
+               offsetof(struct wg_msg_initiation, encrypted_static) +
+               WG_KEM_EK_LEN + WG_TAG_LEN, "hybrid INIT tail offset");
+_Static_assert(offsetof(struct wg_msg_response_hybrid, encrypted_kem) ==
+               offsetof(struct wg_msg_response, encrypted_nothing),
+               "the sealed KEM ciphertext starts where the classical tag does");
+_Static_assert(MLKEM768_EK_LEN == WG_KEM_EK_LEN && MLKEM768_CT_LEN == WG_KEM_CT_LEN &&
+               MLKEM768_SS_LEN == WG_KEY_LEN, "ML-KEM-768 sizes");
+
+static int create_init(struct wg_handshake_state *st, uint32_t local_index,
+                       int hybrid, int retry, uint8_t *out)
 {
+    const size_t kem_len = hybrid ? WG_KEM_EK_LEN + WG_TAG_LEN : 0;
+    uint8_t *const eph        = out + offsetof(struct wg_msg_initiation, ephemeral);
+    uint8_t *const enc_kem    = eph + WG_KEY_LEN;
+    uint8_t *const enc_static = enc_kem + kem_len;
+    uint8_t *const enc_ts     = enc_static + WG_KEY_LEN + WG_TAG_LEN;
+    uint8_t *const mac1       = enc_ts + WG_TAI64N_LEN + WG_TAG_LEN;
+
     uint8_t key[WG_KEY_LEN];
     uint8_t dh_e_s[WG_KEY_LEN];
     uint8_t timestamp[WG_TAI64N_LEN];
     uint8_t nonce[CHACHA20POLY1305_NONCE_LEN];
     int rc = -1;
 
-    memset(msg, 0, sizeof(*msg));
+    memset(out, 0, WG_MSG_INIT_LEN + kem_len);
     zero_nonce(nonce);
+    st->hybrid = hybrid ? 1 : 0;
 
     /* Ci = H(Construction) — cached. */
-    memcpy(st->chain_key, wg_initial_chain_key(), WG_HASH_LEN);
+    memcpy(st->chain_key, hybrid ? wg_initial_chain_key_hybrid()
+                                 : wg_initial_chain_key(), WG_HASH_LEN);
     /* Hi = H(Ci || Identifier) — cached. */
-    memcpy(st->hash, wg_initial_hash(), WG_HASH_LEN);
+    memcpy(st->hash, hybrid ? wg_initial_hash_hybrid()
+                            : wg_initial_hash(), WG_HASH_LEN);
 
     /* Hi = H(Hi || S_pub_responder). */
     wg_mix_hash(st->hash, st->peer_static_pub, WG_KEY_LEN);
+
+    if (hybrid) {
+        /* (E1_dk, E1_ek) = ML-KEM-768.KeyGen(). The encapsulation key is
+         * written where it is sealed below, in place: no 1 184-B copy. */
+        uint8_t seed[MLKEM768_SEED_LEN];
+        esp_fill_random(seed, sizeof(seed));
+        mlkem768_keygen(&st->kem.ws, enc_kem, st->kem.dk, seed);
+        tl_secure_zero(seed, sizeof(seed));
+    }
 
     /* (E_priv, E_pub) = DH-Generate(). */
     if (curve25519_keypair(st->ephemeral_priv, st->ephemeral_pub) != 0) {
         goto out_scrub;
     }
-    memcpy(msg->ephemeral, st->ephemeral_pub, WG_KEY_LEN);
+    memcpy(eph, st->ephemeral_pub, WG_KEY_LEN);
 
     /* Ci = KDF1(Ci, E_pub).
      * Hi = H(Hi || E_pub). */
-    wg_mix_chain_only(st->chain_key, msg->ephemeral, WG_KEY_LEN);
-    wg_mix_hash(st->hash, msg->ephemeral, WG_KEY_LEN);
+    wg_mix_chain_only(st->chain_key, eph, WG_KEY_LEN);
+    wg_mix_hash(st->hash, eph, WG_KEY_LEN);
 
     /* DH(E_priv, S_pub_responder). */
     if (curve25519_dh(dh_e_s, st->ephemeral_priv, st->peer_static_pub) != 0) {
@@ -129,13 +170,24 @@ int wg_handshake_create_initiation(struct wg_handshake_state *st,
     /* (Ci, k) = KDF2(Ci, DH(E_priv, S_pub_resp)). */
     wg_mix_key(st->chain_key, dh_e_s, WG_KEY_LEN, key);
 
-    /* msg.encrypted_static = AEAD(k, 0, S_pub_initiator, Hi). */
-    chacha20poly1305_encrypt(msg->encrypted_static,
+    if (hybrid) {
+        /* msg.encrypted_kem = AEAD(k, 0, E1_ek, Hi).
+         * Hi = H(Hi || msg.encrypted_kem).
+         * The static then goes under the same k at nonce 1. */
+        chacha20poly1305_encrypt(enc_kem, enc_kem, WG_KEM_EK_LEN,
+                                 st->hash, WG_HASH_LEN, key, nonce);
+        wg_mix_hash(st->hash, enc_kem, kem_len);
+        nonce[4] = 1;
+    }
+
+    /* msg.encrypted_static = AEAD(k, 0 | 1, S_pub_initiator, Hi). */
+    chacha20poly1305_encrypt(enc_static,
                              st->local_static_pub, WG_KEY_LEN,
                              st->hash, WG_HASH_LEN,
                              key, nonce);
+    nonce[4] = 0;
     /* Hi = H(Hi || msg.encrypted_static). */
-    wg_mix_hash(st->hash, msg->encrypted_static, sizeof(msg->encrypted_static));
+    wg_mix_hash(st->hash, enc_static, WG_KEY_LEN + WG_TAG_LEN);
 
     /* (Ci, k) = KDF2(Ci, DH(S_priv_initiator, S_pub_responder))
      * — using the cached static_static_dh. */
@@ -143,30 +195,28 @@ int wg_handshake_create_initiation(struct wg_handshake_state *st,
 
     /* msg.encrypted_timestamp = AEAD(k, 0, TAI64N(now), Hi). */
     wg_tai64n_now(timestamp);
-    chacha20poly1305_encrypt(msg->encrypted_timestamp,
+    chacha20poly1305_encrypt(enc_ts,
                              timestamp, WG_TAI64N_LEN,
                              st->hash, WG_HASH_LEN,
                              key, nonce);
     /* Hi = H(Hi || msg.encrypted_timestamp). */
-    wg_mix_hash(st->hash, msg->encrypted_timestamp, sizeof(msg->encrypted_timestamp));
+    wg_mix_hash(st->hash, enc_ts, WG_TAI64N_LEN + WG_TAG_LEN);
 
-    /* Header bytes. */
-    msg->message_type  = WG_MSG_INITIATION;
-    msg->reserved[0]   = 0;
-    msg->reserved[1]   = 0;
-    msg->reserved[2]   = 0;
-    msg->sender_index  = local_index;  /* native LE on ESP32 + x86 hosts */
+    /* Header bytes (reserved are zero from the memset). The retry flag
+     * exists on hybrid messages only (wireguard-go 370747cf8: "to remain
+     * compatible with existing handshakes"). */
+    out[0] = WG_MSG_INITIATION;
+    if (hybrid && retry) out[3] = WG_HS_RETRY_FLAG;
+    memcpy(out + offsetof(struct wg_msg_initiation, sender_index),
+           &local_index, sizeof(local_index));   /* native LE on ESP32 + x86 hosts */
     st->local_index    = local_index;
     st->armed          = 1;
 
     /* mac1 covers everything before the mac1 field, i.e. everything
-     * except mac1 (16 B) + mac2 (16 B). */
-    const size_t macd_off = offsetof(struct wg_msg_initiation, mac1);
-    wg_keyed_mac16(msg->mac1, st->mac1_key, (const uint8_t *)msg, macd_off);
-
-    /* mac2 stays zero. We never have a fresh cookie because we are
+     * except mac1 (16 B) + mac2 (16 B) — the retry flag included.
+     * mac2 stays zero. We never have a fresh cookie because we are
      * outbound-only; there's nobody to rate-limit us. */
-    memset(msg->mac2, 0, sizeof(msg->mac2));
+    wg_keyed_mac16(mac1, st->mac1_key, out, (size_t)(mac1 - out));
 
     rc = 0;
 
@@ -175,21 +225,46 @@ out_scrub:
     tl_secure_zero(dh_e_s,     sizeof(dh_e_s));
     memset(timestamp,  0, sizeof(timestamp));
     memset(nonce,      0, sizeof(nonce));
+    if (rc != 0 && hybrid) {
+        tl_secure_zero(st->kem.dk, sizeof(st->kem.dk));
+        st->hybrid = 0;
+    }
     return rc;
 }
 
-int wg_handshake_process_response(struct wg_handshake_state *st,
-                                  const struct wg_msg_response *msg,
-                                  uint8_t send_key[WG_KEY_LEN],
-                                  uint8_t recv_key[WG_KEY_LEN],
-                                  uint32_t *out_remote_index)
+int wg_handshake_create_initiation(struct wg_handshake_state *st,
+                                   uint32_t local_index,
+                                   struct wg_msg_initiation *msg)
 {
+    return create_init(st, local_index, 0, 0, (uint8_t *)msg);
+}
+
+int wg_handshake_create_initiation_hybrid(struct wg_handshake_state *st,
+                                          uint32_t local_index, int retry,
+                                          struct wg_msg_initiation_hybrid *msg)
+{
+    return create_init(st, local_index, 1, retry, (uint8_t *)msg);
+}
+
+static int process_resp(struct wg_handshake_state *st, const uint8_t *buf,
+                        int hybrid,
+                        uint8_t send_key[WG_KEY_LEN],
+                        uint8_t recv_key[WG_KEY_LEN],
+                        uint32_t *out_remote_index)
+{
+    const size_t kem_len = hybrid ? WG_KEM_CT_LEN + WG_TAG_LEN : 0;
+    const uint8_t *const eph         = buf + offsetof(struct wg_msg_response, ephemeral);
+    const uint8_t *const enc_kem     = eph + WG_KEY_LEN;
+    const uint8_t *const enc_nothing = enc_kem + kem_len;
+    const uint8_t *const mac1        = enc_nothing + WG_TAG_LEN;
+
     uint8_t key[WG_KEY_LEN];
     uint8_t dh_e_e[WG_KEY_LEN];
     uint8_t dh_e_s[WG_KEY_LEN];
     uint8_t tau[WG_HASH_LEN];
     uint8_t plaintext_zero[1];   /* dummy; AEAD payload is empty */
     uint8_t nonce[CHACHA20POLY1305_NONCE_LEN];
+    uint32_t sender_index, receiver_index;
     int rc = -1;
 
     uint8_t ck[WG_HASH_LEN];         /* working copies: a response that   */
@@ -199,16 +274,29 @@ int wg_handshake_process_response(struct wg_handshake_state *st,
     memset(nonce, 0, sizeof(nonce));
     memcpy(ck, st->chain_key, WG_HASH_LEN);
     memcpy(h,  st->hash,      WG_HASH_LEN);
+    memcpy(&sender_index, buf + offsetof(struct wg_msg_response, sender_index),
+           sizeof(sender_index));
+    memcpy(&receiver_index, buf + offsetof(struct wg_msg_response, receiver_index),
+           sizeof(receiver_index));
 
     /* Validate message header before doing any crypto. Reserved bytes
      * must be zero per WireGuard whitepaper §5.4.2; wg_transport_decrypt
-     * already enforces this on data frames, so mirror the check here. */
+     * already enforces this on data frames, so mirror the check here.
+     * A hybrid response may carry the retry flag in the top bit of the
+     * type word (wireguard-go parseTypeField masks it; nothing to do
+     * with it here: it only tells tailscaled which paths to send on). */
     /* No INIT in flight (never built, or already answered and scrubbed):
      * the zeroed chain would let anyone forge an "accepted" response. */
     if (!st->armed) goto out_scrub;
-    if (msg->message_type != WG_MSG_RESPONSE) goto out_scrub;
-    if (msg->reserved[0] | msg->reserved[1] | msg->reserved[2]) goto out_scrub;
-    if (msg->receiver_index != st->local_index) goto out_scrub;
+    /* The kind is fixed by the INIT in flight (ConsumeMessageResponse:
+     * msg.HasKEM != expectingKEM → drop). */
+    if ((st->hybrid != 0) != (hybrid != 0)) goto out_scrub;
+    if (buf[0] != WG_MSG_RESPONSE) goto out_scrub;
+    if (buf[1] | buf[2] |
+        (hybrid ? (uint8_t)(buf[3] & (uint8_t)~WG_HS_RETRY_FLAG) : buf[3])) {
+        goto out_scrub;
+    }
+    if (receiver_index != st->local_index) goto out_scrub;
 
     /* mac1 = MAC(HASH(LABEL_MAC1 || S_pub_initiator), msg[..mac1]) — the
      * responder keys it with OUR static public key. wireguard-go checks it
@@ -216,10 +304,9 @@ int wg_handshake_process_response(struct wg_handshake_state *st,
      * BLAKE2s (key cached by wg_handshake_init) instead of two X25519 for
      * junk aimed at our receiver index. */
     {
-        wg_keyed_mac16(mac, st->mac1_key_self, (const uint8_t *)msg,
-                       offsetof(struct wg_msg_response, mac1));
+        wg_keyed_mac16(mac, st->mac1_key_self, buf, (size_t)(mac1 - buf));
         uint8_t diff = 0;
-        for (size_t i = 0; i < WG_MAC_LEN; i++) diff |= (uint8_t)(mac[i] ^ msg->mac1[i]);
+        for (size_t i = 0; i < WG_MAC_LEN; i++) diff |= (uint8_t)(mac[i] ^ mac1[i]);
         if (diff != 0) goto out_scrub;
     }
 
@@ -232,17 +319,38 @@ int wg_handshake_process_response(struct wg_handshake_state *st,
 
     /* Ci = KDF1(Ci, E_pub_responder).
      * Hi = H(Hi || E_pub_responder). */
-    wg_mix_chain_only(ck, msg->ephemeral, WG_KEY_LEN);
-    wg_mix_hash(h, msg->ephemeral, WG_KEY_LEN);
+    wg_mix_chain_only(ck, eph, WG_KEY_LEN);
+    wg_mix_hash(h, eph, WG_KEY_LEN);
 
-    /* Ci = KDF1(Ci, DH(E_priv_initiator, E_pub_responder)). */
-    if (curve25519_dh(dh_e_e, st->ephemeral_priv, msg->ephemeral) != 0) {
+    if (curve25519_dh(dh_e_e, st->ephemeral_priv, eph) != 0) {
         goto out_scrub;
     }
-    wg_mix_chain_only(ck, dh_e_e, WG_KEY_LEN);
+    if (hybrid) {
+        /* (Ci, k) = KDF2(Ci, DH(E_priv_initiator, E_pub_responder)).
+         * E1_ct = AEAD-open(k, 0, msg.encrypted_kem, Hi) — the key hangs
+         * on es, ss and ee, so only the peer can get a ciphertext past
+         * this tag; anything else stops here, before the decapsulation,
+         * and leaves st (kem.ct included: a failed open writes nothing)
+         * as it was.
+         * Hi = H(Hi || msg.encrypted_kem).
+         * Ci = KDF1(Ci, ML-KEM-768.Decaps(E1_dk, E1_ct)). */
+        uint8_t kem_ss[MLKEM768_SS_LEN];
+        wg_mix_key(ck, dh_e_e, WG_KEY_LEN, key);
+        if (chacha20poly1305_decrypt(st->kem.ct, enc_kem, kem_len,
+                                     h, WG_HASH_LEN, key, nonce) != 0) {
+            goto out_scrub;
+        }
+        wg_mix_hash(h, enc_kem, kem_len);
+        mlkem768_decaps(&st->kem.ws, kem_ss, st->kem.ct, st->kem.dk);
+        wg_mix_chain_only(ck, kem_ss, sizeof(kem_ss));
+        tl_secure_zero(kem_ss, sizeof(kem_ss));
+    } else {
+        /* Ci = KDF1(Ci, DH(E_priv_initiator, E_pub_responder)). */
+        wg_mix_chain_only(ck, dh_e_e, WG_KEY_LEN);
+    }
 
     /* Ci = KDF1(Ci, DH(S_priv_initiator, E_pub_responder)). */
-    if (curve25519_dh(dh_e_s, st->local_static_priv, msg->ephemeral) != 0) {
+    if (curve25519_dh(dh_e_s, st->local_static_priv, eph) != 0) {
         goto out_scrub;
     }
     wg_mix_chain_only(ck, dh_e_s, WG_KEY_LEN);
@@ -264,8 +372,7 @@ int wg_handshake_process_response(struct wg_handshake_state *st,
      * the 16-byte tag; mlen = 0 after subtracting TAG_LEN. The tag
      * verification IS the handshake authentication. */
     if (chacha20poly1305_decrypt(plaintext_zero,
-                                 msg->encrypted_nothing,
-                                 sizeof(msg->encrypted_nothing),
+                                 enc_nothing, WG_TAG_LEN,
                                  h, WG_HASH_LEN,
                                  key, nonce) != 0) {
         goto out_scrub;
@@ -281,7 +388,7 @@ int wg_handshake_process_response(struct wg_handshake_state *st,
         goto out_scrub;
     }
 
-    *out_remote_index = msg->sender_index;
+    *out_remote_index = sender_index;
     rc = 0;
 
 out_scrub:
@@ -302,14 +409,41 @@ out_scrub:
     return rc;
 }
 
+int wg_handshake_process_response(struct wg_handshake_state *st,
+                                  const struct wg_msg_response *msg,
+                                  uint8_t send_key[WG_KEY_LEN],
+                                  uint8_t recv_key[WG_KEY_LEN],
+                                  uint32_t *out_remote_index)
+{
+    return process_resp(st, (const uint8_t *)msg, 0,
+                        send_key, recv_key, out_remote_index);
+}
+
+int wg_handshake_process_response_hybrid(struct wg_handshake_state *st,
+                                         const struct wg_msg_response_hybrid *msg,
+                                         uint8_t send_key[WG_KEY_LEN],
+                                         uint8_t recv_key[WG_KEY_LEN],
+                                         uint32_t *out_remote_index)
+{
+    return process_resp(st, (const uint8_t *)msg, 1,
+                        send_key, recv_key, out_remote_index);
+}
+
 void wg_handshake_scrub_live(struct wg_handshake_state *st)
 {
     tl_secure_zero(st->chain_key,      sizeof(st->chain_key));
     tl_secure_zero(st->hash,           sizeof(st->hash));
     tl_secure_zero(st->ephemeral_priv, sizeof(st->ephemeral_priv));
     tl_secure_zero(st->ephemeral_pub,  sizeof(st->ephemeral_pub));
+    if (st->hybrid) {
+        /* The decapsulation key of the INIT that was in flight. kem.ct is
+         * a ciphertext (public) and kem.ws is left scrubbed by the
+         * primitive after every call. */
+        tl_secure_zero(st->kem.dk, sizeof(st->kem.dk));
+    }
     st->local_index = 0;
     st->armed       = 0;
+    st->hybrid      = 0;
 }
 
 void wg_handshake_scrub(struct wg_handshake_state *st)

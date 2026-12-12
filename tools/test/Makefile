@@ -25,18 +25,23 @@ TL_SRC  := ../../components/tinylink/src
 TL_INC  := ../../components/tinylink/include
 TL_MAIN := ../../main
 
+# ML-KEM-768 + Keccak: linked by everything that links wg_handshake.c
+# since the hybrid handshake (1.4.x).
+WG_KEM  := $(CRYPTO)/mlkem768.c $(CRYPTO)/keccak.c
+
 TARGETS := test_blake2s test_curve25519 test_x25519 test_mapresp \
            test_chacha20 test_poly1305 test_chacha20poly1305 \
            test_hkdf_noise test_wg_handshake test_wg_transport \
            test_wg_demux test_wg_timers test_wg_path test_disco test_stun test_tls_io test_derp \
            test_disco_handler test_disco_prober test_retry_after \
-           test_backoff test_keys_regen test_stun_boot test_skip_value test_jsmn_split \
+           test_backoff test_keys_regen test_keys_disco test_keys_load test_stun_boot test_skip_value test_jsmn_split \
            test_tai64n test_nacl_box test_tsmp test_tl_date test_stats test_noise_ik \
            test_http1 test_ctrl_json test_ts2021 test_hpack test_h2_core test_tls_resume \
            test_addr test_wifi_hint test_wifi_psk test_pwr_diag test_tlm_sched test_tls_offer \
-           test_tls_rtc test_ts2021_e2e test_derp_wlock test_bodystat test_warm
+           test_tls_rtc test_ts2021_e2e test_derp_wlock test_bodystat test_warm \
+           test_keccak test_mlkem768 test_mlkem_sampler test_wg_hybrid
 
-all: $(TARGETS) $(H2_INTEROP)
+all: $(TARGETS) $(H2_INTEROP) $(MLKEM_OSSL)
 
 # /stats: RTC boot-counter record + worst-case JSON line. Header-only;
 # host_include/esp_err.h stands in for ESP-IDF's under tinylink.h.
@@ -69,6 +74,22 @@ test_backoff: test_backoff.c $(TL_INC)/backoff.h
 # Pure identity-regeneration policy (headscale 1:1 NodeKey/MachineKey). Header-only.
 test_keys_regen: test_keys_regen.c $(TL_SRC)/keys_regen.h
 	$(CC) $(CFLAGS) -I$(TL_SRC) -o $@ test_keys_regen.c
+
+# The advertised DISCO key = f(NVS key, capver) (keys_disco.h, 1.4.21):
+# known answers from Python's blake2s and X25519.
+test_keys_disco: test_keys_disco.c $(TL_SRC)/keys_disco.h $(CRYPTO)/blake2s.c \
+                 $(CRYPTO)/curve25519.c $(CRYPTO)/curve25519_fiat32.c $(CRYPTO)/secure_zero.h
+	$(CC) $(CFLAGS) -I$(TL_SRC) -I$(CRYPTO) -o $@ test_keys_disco.c $(CRYPTO)/blake2s.c \
+	    $(CRYPTO)/curve25519.c $(CRYPTO)/curve25519_fiat32.c
+
+# keys.c itself over an in-memory NVS with fault injection
+# (host_include/nvs.h): what is stored, what is shown, what a failure leaves.
+test_keys_load: test_keys_load.c $(TL_SRC)/keys.c $(TL_SRC)/keys.h $(TL_SRC)/keys_disco.h \
+                $(TL_SRC)/keys_regen.h $(TL_INC)/tinylink.h $(CRYPTO)/blake2s.c \
+                $(CRYPTO)/curve25519.c $(CRYPTO)/curve25519_fiat32.c \
+                host_include/nvs.h host_include/esp_err.h host_include/esp_log.h
+	$(CC) $(CFLAGS) -I$(TL_SRC) -I$(TL_INC) -I$(CRYPTO) -Ihost_include -o $@ test_keys_load.c \
+	    $(TL_SRC)/keys.c $(CRYPTO)/blake2s.c $(CRYPTO)/curve25519.c $(CRYPTO)/curve25519_fiat32.c
 
 # Boot STUN probe hand-off (round 1.3.5): every interleaving of the
 # probe task and the waiter. Header-only.
@@ -127,6 +148,48 @@ test_blake2s: test_blake2s.c $(CRYPTO)/blake2s.c $(CRYPTO)/blake2s.h
 test_curve25519: test_curve25519.c $(CRYPTO)/curve25519.c $(CRYPTO)/curve25519_fiat32.c $(CRYPTO)/curve25519.h
 	$(CC) $(CFLAGS) -I$(CRYPTO) -o $@ test_curve25519.c $(CRYPTO)/curve25519.c $(CRYPTO)/curve25519_fiat32.c
 
+# FIPS 202 (crypto/keccak.c: SHA3-256 / SHA3-512 / SHAKE128 / SHAKE256,
+# the hashes and XOFs under ML-KEM-768): NIST CAVP byte vectors, Monte
+# Carlo and hashlib rate-boundary vectors (keccak_kat.h, regenerate with
+# gen_keccak_vectors.py), incremental absorb / squeeze at random splits.
+test_keccak: test_keccak.c keccak_kat.h $(CRYPTO)/keccak.c $(CRYPTO)/keccak.h $(CRYPTO)/secure_zero.h
+	$(CC) $(CFLAGS) -I$(CRYPTO) -o $@ test_keccak.c $(CRYPTO)/keccak.c
+
+# ML-KEM-768 (crypto/mlkem768.c, FIPS 203). Includes the .c to reach the
+# static arithmetic (compression exhaustively, Barrett / Montgomery, NTT vs
+# the FIPS 203 sums, ring products vs schoolbook, CBD, SampleNTT); NIST
+# ACVP keyGen / encapDecap / key checks (mlkem768_kat.h, regenerate with
+# gen_mlkem768_vectors.py); Go's TestAccumulated over 10 000 iterations;
+# rejection, out-of-range and alignment edge cases.
+test_mlkem768: test_mlkem768.c mlkem768_kat.h $(CRYPTO)/mlkem768.c $(CRYPTO)/mlkem768.h \
+               $(CRYPTO)/keccak.c $(CRYPTO)/keccak.h $(CRYPTO)/secure_zero.h
+	$(CC) $(CFLAGS) -I$(CRYPTO) -o $@ test_mlkem768.c $(CRYPTO)/keccak.c
+
+# The fused matrix sampler on chosen XOF streams (carries, block
+# boundaries, 3 to 57 blocks) against SampleNTT + BaseCaseMultiply. It
+# replaces the Keccak functions with a block feeder: keccak.c is not
+# linked.
+test_mlkem_sampler: test_mlkem_sampler.c $(CRYPTO)/mlkem768.c $(CRYPTO)/mlkem768.h \
+                    $(CRYPTO)/keccak.h $(CRYPTO)/secure_zero.h
+	$(CC) $(CFLAGS) -I$(CRYPTO) -o $@ test_mlkem_sampler.c
+
+# Optional: ML-KEM-768 against the system OpenSSL's own FIPS 203 code,
+# live (same keys from the same seeds, encapsulation both ways, tampered
+# ciphertexts). Needs libcrypto >= 3.5 (pkg-config); else skipped with a
+# notice, like the nghttp2 interop. Not counted in CI's OK floor (the
+# runner's OpenSSL 3.0 has no ML-KEM).
+ifneq ($(shell pkg-config --atleast-version=3.5 libcrypto 2>/dev/null && echo y),)
+  OSSL_CFLAGS := $(shell pkg-config --cflags libcrypto)
+  OSSL_LIBS   := $(shell pkg-config --libs libcrypto)
+  MLKEM_OSSL  := test_mlkem768_openssl
+else
+  MLKEM_OSSL  :=
+endif
+test_mlkem768_openssl: test_mlkem768_openssl.c $(CRYPTO)/mlkem768.c $(CRYPTO)/mlkem768.h \
+                       $(CRYPTO)/keccak.c $(CRYPTO)/keccak.h
+	$(CC) $(CFLAGS) $(OSSL_CFLAGS) -DMLKEM768_WITH_ENCAPS -I$(CRYPTO) -o $@ test_mlkem768_openssl.c \
+	    $(CRYPTO)/mlkem768.c $(CRYPTO)/keccak.c $(OSSL_LIBS)
+
 # X25519 on the round-1.3.3 field (C6): RFC 7748 iterated vector, 4 000
 # cross-checks against curve25519-donna (ref/, the pre-1.3.3 X25519),
 # the carry-free field ops against a mod-p reference. Includes
@@ -142,7 +205,7 @@ test_x25519: test_x25519.c $(CRYPTO)/curve25519_fiat32.c $(CRYPTO)/curve25519.c 
 # oracle for chunking / truncation / mutation tests.
 test_mapresp: test_mapresp.c $(TL_SRC)/mapreq.c $(TL_SRC)/mapreq.h $(TL_SRC)/netmap.h \
               $(TL_SRC)/jsmn.h $(TL_SRC)/jsmn_split.h $(TL_SRC)/jsmn_skip.h $(TL_SRC)/ctrl_buf.h \
-              $(TL_SRC)/tl_addr.h \
+              $(TL_SRC)/tl_addr.h $(TL_SRC)/tl_nodecap.h \
               ref/mapresp_ref.c ref/mapresp_133.c
 	$(CC) $(CFLAGS) -I$(TL_SRC) -o $@ test_mapresp.c $(TL_SRC)/mapreq.c ref/mapresp_ref.c
 
@@ -309,12 +372,31 @@ test_wg_handshake: test_wg_handshake.c \
                   $(TL_SRC)/wg_proto.c $(TL_SRC)/wg_proto.h \
                   $(CRYPTO)/blake2s.c $(CRYPTO)/curve25519.c $(CRYPTO)/curve25519_fiat32.c \
                   $(CRYPTO)/hkdf_blake2s.c $(CRYPTO)/chacha20.c \
-                  $(CRYPTO)/poly1305_donna.c $(CRYPTO)/chacha20poly1305.c
+                  $(CRYPTO)/poly1305_donna.c $(CRYPTO)/chacha20poly1305.c $(WG_KEM)
 	$(CC) $(CFLAGS) -I$(TL_SRC) -I$(CRYPTO) -o $@ test_wg_handshake.c \
 	    $(TL_SRC)/wg_handshake.c $(TL_SRC)/wg_proto.c \
 	    $(CRYPTO)/blake2s.c $(CRYPTO)/curve25519.c $(CRYPTO)/curve25519_fiat32.c \
 	    $(CRYPTO)/hkdf_blake2s.c $(CRYPTO)/chacha20.c \
-	    $(CRYPTO)/poly1305_donna.c $(CRYPTO)/chacha20poly1305.c
+	    $(CRYPTO)/poly1305_donna.c $(CRYPTO)/chacha20poly1305.c $(WG_KEM)
+
+# The hybrid post-quantum handshake (Tailscale v1.106, capver 152; round
+# M27): Noise IKhfs+psk2 with ML-KEM-768, initiator side. Transcripts
+# recorded against the unmodified responder of tailscale/wireguard-go
+# (wg_hybrid_vectors.h, regenerated by ref/wg_hybrid_oracle/run.sh), a
+# responder written in the test from wireguard-go's noise-protocol.go, and
+# the rejects. MLKEM768_WITH_ENCAPS: the test's responder encapsulates;
+# the firmware never does.
+test_wg_hybrid: test_wg_hybrid.c wg_hybrid_vectors.h \
+               $(TL_SRC)/wg_handshake.c $(TL_SRC)/wg_handshake.h \
+               $(TL_SRC)/wg_proto.c $(TL_SRC)/wg_proto.h \
+               $(CRYPTO)/blake2s.c $(CRYPTO)/curve25519.c $(CRYPTO)/curve25519_fiat32.c \
+               $(CRYPTO)/hkdf_blake2s.c $(CRYPTO)/chacha20.c \
+               $(CRYPTO)/poly1305_donna.c $(CRYPTO)/chacha20poly1305.c $(WG_KEM)
+	$(CC) $(CFLAGS) -DMLKEM768_WITH_ENCAPS -I$(TL_SRC) -I$(CRYPTO) -o $@ test_wg_hybrid.c \
+	    $(TL_SRC)/wg_handshake.c $(TL_SRC)/wg_proto.c \
+	    $(CRYPTO)/blake2s.c $(CRYPTO)/curve25519.c $(CRYPTO)/curve25519_fiat32.c \
+	    $(CRYPTO)/hkdf_blake2s.c $(CRYPTO)/chacha20.c \
+	    $(CRYPTO)/poly1305_donna.c $(CRYPTO)/chacha20poly1305.c $(WG_KEM)
 
 # WG datagram classifier (UDP demuxer dispatch logic).
 test_wg_demux: test_wg_demux.c $(TL_SRC)/wg_demux.c $(TL_SRC)/wg_demux.h
@@ -451,7 +533,7 @@ test_wg_transport: test_wg_transport.c \
 	    $(CRYPTO)/chacha20.c $(CRYPTO)/poly1305_donna.c \
 	    $(CRYPTO)/chacha20poly1305.c
 
-.PHONY: all test asan clean mbedtls-ref h2_interop.run $(addsuffix .run,$(TARGETS))
+.PHONY: all test asan clean mbedtls-ref h2_interop.run mlkem_openssl.run $(addsuffix .run,$(TARGETS))
 
 # ---- Optional: the pre-1.3.2 mbedTLS path as a reference ----------------
 # Not part of `make test` (CI has no ESP-IDF). Needs IDF_PATH (or
@@ -511,15 +593,17 @@ asan:
 test: test_blake2s.run test_curve25519.run test_x25519.run test_mapresp.run \
       test_chacha20.run test_poly1305.run test_chacha20poly1305.run \
       test_hkdf_noise.run test_wg_handshake.run test_wg_transport.run \
-      test_wg_demux.run test_wg_timers.run test_wg_path.run test_disco.run test_stun.run test_tls_io.run \
+      test_wg_demux.run test_wg_hybrid.run test_wg_timers.run test_wg_path.run test_disco.run test_stun.run test_tls_io.run \
       test_derp.run test_disco_handler.run test_disco_prober.run \
-      test_retry_after.run test_backoff.run test_keys_regen.run test_stun_boot.run \
+      test_retry_after.run test_backoff.run test_keys_regen.run test_keys_disco.run test_keys_load.run test_stun_boot.run \
       test_skip_value.run test_jsmn_split.run test_tai64n.run \
       test_nacl_box.run test_tsmp.run test_tl_date.run test_stats.run test_noise_ik.run \
       test_http1.run test_ctrl_json.run test_ts2021.run test_hpack.run test_h2_core.run \
       test_tls_resume.run test_addr.run test_wifi_hint.run test_wifi_psk.run test_pwr_diag.run \
       test_tlm_sched.run test_tls_offer.run test_tls_rtc.run test_ts2021_e2e.run \
-      test_derp_wlock.run test_bodystat.run test_warm.run h2_interop.run
+      test_derp_wlock.run test_bodystat.run test_warm.run test_keccak.run test_mlkem768.run \
+      test_mlkem_sampler.run \
+      h2_interop.run mlkem_openssl.run
 
 test_tls_rtc.run: test_tls_rtc
 	$(RUNNER) ./test_tls_rtc
@@ -584,6 +668,23 @@ test_blake2s.run: test_blake2s
 test_curve25519.run: test_curve25519
 	$(RUNNER) ./test_curve25519
 
+test_keccak.run: test_keccak
+	$(RUNNER) ./test_keccak
+
+test_mlkem768.run: test_mlkem768
+	$(RUNNER) ./test_mlkem768
+
+test_mlkem_sampler.run: test_mlkem_sampler
+	$(RUNNER) ./test_mlkem_sampler
+
+ifneq ($(MLKEM_OSSL),)
+mlkem_openssl.run: test_mlkem768_openssl
+	$(RUNNER) ./test_mlkem768_openssl
+else
+mlkem_openssl.run:
+	@echo "mlkem768 openssl differential: skipped — no libcrypto >= 3.5 (pkg-config libcrypto)"
+endif
+
 test_x25519.run: test_x25519
 	$(RUNNER) ./test_x25519
 
@@ -607,6 +708,10 @@ test_backoff.run: test_backoff
 
 test_keys_regen.run: test_keys_regen
 	$(RUNNER) ./test_keys_regen
+test_keys_disco.run: test_keys_disco
+	$(RUNNER) ./test_keys_disco
+test_keys_load.run: test_keys_load
+	$(RUNNER) ./test_keys_load
 
 test_stun_boot.run: test_stun_boot
 	$(RUNNER) ./test_stun_boot
@@ -644,6 +749,9 @@ test_wg_transport.run: test_wg_transport
 test_wg_demux.run: test_wg_demux
 	$(RUNNER) ./test_wg_demux
 
+test_wg_hybrid.run: test_wg_hybrid
+	$(RUNNER) ./test_wg_hybrid
+
 test_wg_timers.run: test_wg_timers
 	$(RUNNER) ./test_wg_timers
 
@@ -675,5 +783,6 @@ test_retry_after.run: test_retry_after
 	$(RUNNER) ./test_retry_after
 
 clean:
-	rm -f $(TARGETS) test_aead_mbedtls test_noise_ik_mbedtls test_h2_interop test_h2_ref
+	rm -f $(TARGETS) test_aead_mbedtls test_noise_ik_mbedtls test_h2_interop test_h2_ref \
+	    test_mlkem768_openssl
 	rm -rf $(MBEDTLS_REF) $(NG_LIB_DIR)

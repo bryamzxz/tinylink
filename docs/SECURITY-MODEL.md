@@ -36,11 +36,28 @@ We **do not** defend against:
 |-----------------|-------------------------------|--------------------------------|
 | MachineKey      | Noise IK static (ts2021)      | NVS `tl_keys/machine` (32 B)   |
 | NodeKey         | WireGuard static (M2+)        | NVS `tl_keys/node` (32 B)      |
-| DiscoKey        | NaCl-box (DISCO, M3+)         | NVS `tl_keys/disco` (32 B)     |
+| DiscoKey        | NaCl-box (DISCO, M3+)         | derived at boot from NVS `tl_keys/disco` (32 B) and the capver (1.4.21, below) |
 | NLKey           | TKA / network-lock signing    | currently sent as 32 zero bytes (`"nlpub:" + 64 zeros`) — TKA is disabled in M1 and the server tolerates a zero NLKey. M7 hardening swaps in real Ed25519 NLPrivate generation and NVS persistence. |
 | Tailscale auth key (`tskey-auth-…`) | one-time register | NVS `tl_creds/auth_key` (str)  |
 | WiFi PSK        | local network association     | NVS `tl_creds/wifi_pass` (str) |
 | Pinned control plane pub | TOFU pin               | NVS `tl_pin/control_pub` (32 B)|
+
+**The DiscoKey is derived (1.4.21).** NVS holds one 32-byte disco
+secret, generated once. The key the node uses and advertises is
+`BLAKE2s-256(key = that secret, "tinylink disco v1" || capver LE32)`,
+clamped (`keys_disco.h`) — one per capver the firmware has advertised,
+so that a firmware change of capver reaches the peers at once
+(`PROTOCOL.md`, "Telling the peers"). Keyed BLAKE2s is used as a PRF:
+the public keys of two capvers, and the private key of one if it
+leaked from RAM, say nothing about the others or about the NVS secret.
+An image older than 1.4.21 uses the NVS secret itself as its DISCO
+key, so the same 32 bytes are an X25519 scalar there and a BLAKE2s key
+here; no relation between the two uses is known. Whoever reads the
+flash has the secret and every key derived from it, as before (next
+paragraph). `keys_load_or_generate` returns all zeroes on any error,
+and the key block of the keyed hash is erased; what a hash leaves in
+dead stack frames is not (the same residue as every other key use in
+the tree, see the handshake's below).
 
 **At-rest key storage — NOT currently encrypted.** The keys are read and
 written through the plain default NVS partition (`keys.c` calls
@@ -157,6 +174,131 @@ in-tree vendored implementations because the ESP32's hardware AES
 accelerator is irrelevant to ChaCha and the implementations are
 already constant-time. BLAKE2s is small enough that vendoring is
 cheaper than dragging in another dependency.
+
+## Post-quantum: the hybrid handshake (1.4.x → 1.6.0)
+
+**Why now.** On 2026-12-02 the NSA advised owners, operators and
+vendors of US National Security Systems to accelerate the transition to
+post-quantum cryptography immediately: discoveries disclosed by
+frontier AI companies "impact the security of some cryptographic
+systems currently in use" (unnamed), and "adversaries are already
+collecting encrypted information to decrypt once the capabilities
+become available". Its actions: inventory the public-key dependencies
+(signatures and firmware validation included), put quantum-resistant
+firmware signatures and hardware roots of trust first, require
+CNSA 2.0, and keep processing power and memory in reserve for
+algorithm changes. tinylink is not such a system; the threat it names —
+harvest now, decrypt later — applies to any tunnel. The same day
+Tailscale v1.106 added the hybrid WireGuard handshake this device now
+speaks (`PROTOCOL.md`).
+
+**Inventory — every public-key operation on the device:**
+
+| Where | Algorithm | Against a recording decrypted later |
+|---|---|---|
+| WireGuard session keys, peer ≥ v1.106 | X25519 **+ ML-KEM-768**, both ephemeral | protected: the keys need both broken |
+| WireGuard session keys, older peer (or control disabled hybrid) | X25519 | **exposed** — the peer has to upgrade |
+| WireGuard authentication (static keys) and the sealed static in the INIT | X25519 | identities in a recording can be read later; impersonation needs the break at handshake time, the past stays closed |
+| ts2021 control (Noise IK, control key pinned) | X25519 | **exposed**: the netmap (peers' public keys, endpoints), and the auth key of a first registration — upstream's protocol, unchanged in v1.106 |
+| TLS to DERP and the control :443 fallback | ECDHE X25519, RSA / ECDSA chains | the outer layer only: inside it WireGuard (above) and DISCO |
+| DISCO (NaCl box, static disco keys) | X25519 | path metadata: endpoints, ping timing |
+| Firmware validation | none (secure boot off, serial flashing, no OTA) | no signature scheme to migrate; physical access is outside the model (Adversary, above) |
+
+Symmetric primitives (ChaCha20-Poly1305 with 256-bit keys, BLAKE2s) are
+not what the advisory is about.
+
+**What the hybrid handshake gives and does not give.**
+
+- *Forward secrecy against a quantum attacker* for the tunnel: the
+  transport keys depend on the ephemeral X25519 secret **and** on the
+  ML-KEM-768 secret. ML-KEM-768 is NIST category 3, the parameter set
+  Tailscale chose; CNSA 2.0 names ML-KEM-1024 — interoperability
+  decides here, and the code is specific to 768.
+- *Not* post-quantum authentication, and not identity hiding: both
+  remain X25519, as upstream. The Tailscale PSK slot is all zeros.
+- *Downgrade.* The kind is chosen from the netmap (`peer.Cap ≥ 152`
+  and no `disable-hybrid-handshakes` capability), so the control plane
+  — or whoever controls it — can hold a pair at the classical
+  handshake. That is upstream's trust model (its comment calls the
+  capability "a temporary panic disable … to be deleted to remove the
+  control server's ability to downgrade"). Nothing on the wire can:
+  the two kinds have different protocol names in the hash and a
+  responder drops the kind its own netmap does not name. The initiator
+  here does send the other kind when the netmap's goes unanswered
+  (`PROTOCOL.md`, "When the two netmaps disagree" — control tells the
+  two ends at different times, measured in minutes), and that changes
+  nothing for an attacker: a classical session needs a responder whose
+  control data says classical, which is the case control already
+  decides; dropping our hybrid INITs buys a classical INIT the peer
+  drops. Every session logs its kind (`session up … [hybrid-pq]`), a
+  session of the kind the netmap does not name is a warning, and a kind
+  change is logged with the peer's capver.
+- *The window after a capver change.* Until control has told the peer
+  that this device is at 152, the pair is classical — for the peer by
+  rule, for the device by probe — and such sessions are exposed like
+  any classical one. Each rekey (2 minutes) asks for the hybrid
+  handshake first, so the exposure ends with the first rekey after the
+  peer is told. Control tells a peer when the peer reopens its own map
+  stream: on the sensor's bump (2026-12-10) the collector took six
+  hours, until its nightly restart, and answered the hybrid handshake
+  0.44 s after it was back; a peer that never reconnects keeps the pair
+  classical (`docs/BACKLOG.md`).
+- *headscale before 0.29.8* sends the viewer's capver as every peer's
+  `Cap` (fixed by `ca934617`): a capver-152 tinylink there asks peers
+  that cannot answer it for the hybrid handshake first, at every
+  handshake, and gets the classical one an attempt later. It works;
+  0.29.8 or later removes the wasted attempt.
+
+**Implementation properties** (each measured or tested, see
+`CHANGELOG.md` 1.4.5–1.4.19):
+
+- *Ephemeral.* A fresh ML-KEM pair per INIT (`esp_fill_random`, with
+  the radio on — a handshake only happens then); the decapsulation key
+  lives in static memory from the INIT to its response or its
+  replacement and is scrubbed with the rest of the live Noise state.
+- *Constant time.* No division, no secret-dependent branch or index in
+  the object code; decapsulation takes the same cycle count on the chip
+  for valid, tampered and random ciphertexts (per-input minimum
+  1 081 219 cycles, spread 0). Implicit rejection: a ciphertext that is
+  not one yields a secret nobody else has, and the handshake's final
+  tag fails like any other forgery. The object-code part is a property
+  of one compiler: `tools/crypto_objcheck.py` fails the CI build on a
+  division instruction or a libgcc helper in the two objects; which
+  branches depend on what was audited by hand on that object code and
+  has to be audited again when the toolchain changes. Not covered, as
+  for X25519: whether the multiplier's latency depends on its operands
+  on LX6 silicon beyond that measured spread, and electromagnetic side
+  channels.
+- *What stays in memory.* The workspace, the named temporaries and the
+  decapsulation key are zeroed; compiler spills are not, as everywhere
+  in `crypto/`. Measured below the stack pointer after a decapsulation:
+  five words of Keccak column parities from the last permutation and a
+  few noise coefficients — no chunk of a key, seed, message, the
+  re-encryption coins or the shared secret. The task's next calls
+  overwrite them.
+- *Reviewed by someone who did not write it* (1.4.18): no high or
+  medium finding in the ML-KEM / Keccak code nor in the handshake's
+  integration; the ranges re-derived by interval analysis, the sampler
+  driven through states SHAKE128 reaches once in 2^105, the firmware's
+  own objects run on QEMU against a plain FIPS 203 reference.
+- *Deterministic memory.* No heap: the key, the opened ciphertext and
+  the primitive's workspace are static (≈ 5.9 KiB); the calls take
+  672 / 704 B of stack and no task's worst case moved.
+- *Work before authentication.* A forged 1 196-byte response costs the
+  keyed mac1, then one X25519 and one AEAD pass; the decapsulation
+  (4.5 ms) runs only after an AEAD tag that needs the peer's static
+  key. A classical forgery costs two X25519 as before.
+- *Verified against the real thing.* The unmodified responder of
+  tailscale/wireguard-go accepts this initiator's INITs and its
+  responses yield its keys (`test_wg_hybrid`); ML-KEM against NIST's
+  ACVP vectors, Go's accumulated test and OpenSSL; both known-answer
+  tests on the chip itself.
+
+**Reserve for the next change** (the advisory's "cryptographic
+agility"): 51 % of the app partition and 147 KB of heap are free
+after this, and a handshake's ML-KEM is 8.5 ms of CPU every two
+minutes. A larger parameter set or a post-quantum signature for the
+control protocol would fit; they follow upstream.
 
 ## What we explicitly do not enforce on-device
 
@@ -473,7 +615,10 @@ threat-model record; the commit-level detail lives in `CHANGELOG.md`.
 
 Done (host KATs in `tools/test`, run in CI plain and under ASan/UBSan):
 RFC 7693 BLAKE2s, RFC 7748 X25519, RFC 8439 ChaCha20 / Poly1305 /
-AEAD (incl. Appendix A.3 / A.5), the WireGuard handshake transcript,
+AEAD (incl. Appendix A.3 / A.5), FIPS 202 SHA-3 / SHAKE (NIST CAVP),
+FIPS 203 ML-KEM-768 (NIST ACVP, Go's accumulated test, OpenSSL live),
+the WireGuard handshake transcript and the hybrid one against the
+unmodified tailscale/wireguard-go responder (`test_wg_hybrid`),
 the ts2021 Noise IK transcript (`test_noise_ik`: handshake + transport
 records against an OpenSSL-based generator and an in-file responder;
 `make mbedtls-ref` re-runs it on the pre-1.3.2 mbedTLS-chachapoly

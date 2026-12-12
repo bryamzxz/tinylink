@@ -346,7 +346,7 @@ static void test_preface_and_request_bytes(void)
 
     s_io.out_len = 0;
     s_io.sends = 0;
-    const char *body = "{\"Version\":148}";
+    const char *body = "{\"Version\":152}";
     static const h2_field_t req[] = {
         { ":method", "POST" }, { ":scheme", "https" }, { ":path", "/machine/register" },
         { ":authority", "controlplane.tailscale.com" },

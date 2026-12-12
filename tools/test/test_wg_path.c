@@ -1365,6 +1365,125 @@ static void test_init_fresh(void)
     ok("init/below-rekey-timeout", WG_INIT_FRESH_AFTER_MS < 5000);
 }
 
+/* The hybrid retry flag follows the attempt counters of the handshake
+ * being built, as wireguard-go's isRetry follows its retransmit timer. */
+static void test_init_is_retry(void)
+{
+    /* Cold: first INIT of a burst unflagged, every retransmit flagged. */
+    ok("init-retry/cold-first", !wg_init_is_retry(false, 0, 0));
+    ok("init-retry/cold-second", wg_init_is_retry(false, 0, 1));
+    ok("init-retry/cold-last", wg_init_is_retry(false, 0, 17));
+    /* A rekey left half-counted does not flag the cold handshake that
+     * follows its give-up (both counters restart), nor the reverse. */
+    ok("init-retry/cold-ignores-rekey-count", !wg_init_is_retry(false, 3, 0));
+    /* Rekey with the session up: the same, on its own counter. */
+    ok("init-retry/rekey-first", !wg_init_is_retry(true, 0, 0));
+    ok("init-retry/rekey-second", wg_init_is_retry(true, 1, 0));
+    ok("init-retry/rekey-ignores-cold-count", !wg_init_is_retry(true, 0, 4));
+}
+
+/* The kind of each attempt: the netmap's while it is confirmed; until
+ * then a rekey probes the other kind on odd attempts and a cold burst
+ * from its third INIT on. */
+#define KIND(rule, can, conf, up, a) wg_init_kind_hybrid((rule), (can), (conf), (up), (a))
+static void test_init_kind(void)
+{
+    /* A build below capver 152 never speaks hybrid, whatever it is told. */
+    bool good = true;
+    for (int a = 0; a < 16; a++) {
+        for (int up = 0; up < 2; up++) {
+            good &= !KIND(true, false, false, up, a);
+            good &= !KIND(true, false, true, up, a);
+            good &= !KIND(false, false, false, up, a);
+        }
+    }
+    ok("init-kind/not-capable-always-classical", good);
+
+    /* Rekey, unconfirmed: the netmap's kind first, then alternating. */
+    ok("init-kind/rekey-first-is-rule", KIND(true, true, false, true, 0));
+    ok("init-kind/rekey-second-is-other", !KIND(true, true, false, true, 1));
+    ok("init-kind/rekey-third-is-rule", KIND(true, true, false, true, 2));
+    ok("init-kind/rekey-classical-rule-probes-hybrid",
+       !KIND(false, true, false, true, 0) && KIND(false, true, false, true, 1));
+    good = true;
+    for (int a = 0; a < 24; a++) {
+        good &= KIND(true, true, false, true, a) == ((a & 1) == 0);
+        good &= KIND(false, true, false, true, a) == ((a & 1) == 1);
+    }
+    ok("init-kind/rekey-alternates-through-a-whole-budget", good);
+
+    /* Cold, unconfirmed: the quick second INIT (2 s) still speaks the
+     * netmap's kind; the other kind from the third on, every second. */
+    ok("init-kind/cold-first-is-rule", KIND(true, true, false, false, 0));
+    ok("init-kind/cold-quick-retry-is-rule", KIND(true, true, false, false, 1));
+    ok("init-kind/cold-third-is-other", !KIND(true, true, false, false, 2));
+    ok("init-kind/cold-fourth-is-rule", KIND(true, true, false, false, 3));
+    ok("init-kind/cold-classical-rule-probes-hybrid-third",
+       !KIND(false, true, false, false, 0) && !KIND(false, true, false, false, 1) &&
+       KIND(false, true, false, false, 2));
+    good = true;
+    int rule_n = 0, other_n = 0;
+    for (int a = 0; a < 12; a++) {            /* WG_HANDSHAKE_MAX_RETRIES */
+        const bool h = KIND(true, true, false, false, a);
+        good &= h == (a < 2 || (a & 1) == 1);
+        if (h) rule_n++; else other_n++;
+    }
+    ok("init-kind/cold-schedule-over-a-budget", good && rule_n == 7 && other_n == 5);
+    /* Whatever the peer was told, a cold burst reaches the kind it
+     * answers by the third INIT and a rekey by the second. */
+    good = true;
+    for (int rule = 0; rule < 2; rule++) {
+        bool seen_h = false, seen_c = false;
+        for (int a = 0; a < 3; a++) {
+            if (KIND(rule, true, false, false, a)) seen_h = true; else seen_c = true;
+        }
+        good &= seen_h && seen_c;
+        good &= KIND(rule, true, false, true, 0) != KIND(rule, true, false, true, 1);
+    }
+    ok("init-kind/both-kinds-within-three-cold-two-rekey", good);
+
+    /* Confirmed: the rule alone, as upstream — no attempt speaks the other. */
+    good = true;
+    for (int a = 0; a < 24; a++) {
+        for (int up = 0; up < 2; up++) {
+            good &= KIND(true, true, true, up, a);
+            good &= !KIND(false, true, true, up, a);
+        }
+    }
+    ok("init-kind/confirmed-never-probes", good);
+
+    /* The retry flag stays what it was: any hybrid INIT after the first
+     * attempt is flagged (and mirrored over DERP) — the quick retry and
+     * the probes alike. */
+    ok("init-kind/cold-quick-retry-hybrid-and-flagged",
+       KIND(true, true, false, false, 1) && wg_init_is_retry(false, 0, 1));
+    ok("init-kind/cold-probe-hybrid-and-flagged",
+       KIND(false, true, false, false, 2) && wg_init_is_retry(false, 0, 2));
+    ok("init-kind/rekey-first-hybrid-unflagged",
+       KIND(true, true, false, true, 0) && !wg_init_is_retry(true, 0, 0));
+
+    /* After the netmap's kind changed, the next INIT speaks the new
+     * kind: a rekey restarts, a cold burst that has sent something
+     * continues at its (rule-kind) second attempt. */
+    good = true;
+    for (int a = 0; a < 13; a++) {
+        const int cold = wg_init_attempt_after_kind_change(false, a);
+        const int rk = wg_init_attempt_after_kind_change(true, a);
+        good &= cold == (a == 0 ? 0 : 1) && rk == 0;
+        for (int rule = 0; rule < 2; rule++) {
+            good &= KIND(rule, true, false, false, cold) == (bool)rule;
+            good &= KIND(rule, true, false, true, rk) == (bool)rule;
+        }
+    }
+    ok("init-kind/after-rule-change-next-init-is-the-new-kind", good);
+    /* ... on the quick-retry clock when one INIT was out (attempt == 1
+     * is what handshake_retry_us keys on), and never past a fresh budget. */
+    ok("init-kind/after-rule-change-keeps-quick-retry",
+       wg_init_attempt_after_kind_change(false, 1) == 1 &&
+       wg_init_attempt_after_kind_change(false, 9) == 1);
+}
+#undef KIND
+
 /* ---------------------------------------------------------------------
  * Simulation: the sensor (this module + the RX task's timer passes) and
  * its peer (wireguard-go's keepalive timer) over configurable paths. */
@@ -2622,6 +2741,8 @@ int main(void)
     test_unmanaged();
     test_deadline_agrees();
     test_init_fresh();
+    test_init_is_retry();
+    test_init_kind();
     test_sim();
     if (fails) {
         printf("test_wg_path: %d FAIL\n", fails);

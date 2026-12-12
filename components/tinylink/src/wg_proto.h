@@ -26,6 +26,8 @@ extern "C" {
 #define WG_TAG_LEN          16   /* AEAD tag */
 #define WG_MAC_LEN          16   /* mac1 / mac2 */
 #define WG_INDEX_LEN         4   /* sender / receiver index */
+#define WG_KEM_EK_LEN     1184   /* ML-KEM-768 encapsulation key (FIPS 203) */
+#define WG_KEM_CT_LEN     1088   /* ML-KEM-768 ciphertext */
 
 /* --- Message types --------------------------------------------------- */
 
@@ -34,10 +36,24 @@ extern "C" {
 #define WG_MSG_COOKIE_REPLY  3
 #define WG_MSG_TRANSPORT     4
 
+/* Handshake retry flag (Tailscale, wireguard-go 370747cf8): bit 31 of the
+ * little-endian type word, i.e. bit 7 of reserved[2]. Set only on hybrid
+ * handshake messages: on an INIT that retries an unanswered one, and
+ * echoed by the responder in its answer, which tailscaled then also
+ * sends through DERP (the larger messages may not fit a direct path's
+ * MTU). Covered by mac1, not by the handshake hash: a routing hint with
+ * no cryptographic meaning. Receivers mask it before reading the type. */
+#define WG_HS_RETRY_FLAG     0x80
+
 /* --- Protocol constants (Noise IKpsk2 + WireGuard) ------------------- */
 
 /* "Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s" — exactly 37 bytes. */
 extern const uint8_t WG_CONSTRUCTION[37];
+/* "Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s" — exactly 50
+ * bytes. The hybrid post-quantum handshake of Tailscale v1.106 (capver
+ * 152): IKpsk2 with the Noise HFS extension, an ephemeral ML-KEM-768
+ * key agreement next to the ephemeral X25519 one. */
+extern const uint8_t WG_CONSTRUCTION_HYBRID[50];
 /* "WireGuard v1 zx2c4 Jason@zx2c4.com" — exactly 34 bytes. */
 extern const uint8_t WG_IDENTIFIER[34];
 /* "mac1----" — 8 bytes. */
@@ -75,6 +91,44 @@ struct __attribute__((packed)) wg_msg_response {
 _Static_assert(sizeof(struct wg_msg_response) == 92,
                "wg_msg_response must be 92 bytes");
 
+/* Hybrid MessageInitiation, 1 348 bytes: the classical layout with the
+ * initiator's ephemeral ML-KEM-768 encapsulation key, sealed, between
+ * the ephemeral and the static. */
+struct __attribute__((packed)) wg_msg_initiation_hybrid {
+    uint8_t  message_type;        /* WG_MSG_INITIATION = 1 */
+    uint8_t  reserved[3];         /* zero; reserved[2] may carry WG_HS_RETRY_FLAG */
+    uint32_t sender_index;
+    uint8_t  ephemeral[WG_KEY_LEN];
+    uint8_t  encrypted_kem[WG_KEM_EK_LEN + WG_TAG_LEN];
+    uint8_t  encrypted_static[WG_KEY_LEN + WG_TAG_LEN];
+    uint8_t  encrypted_timestamp[WG_TAI64N_LEN + WG_TAG_LEN];
+    uint8_t  mac1[WG_MAC_LEN];
+    uint8_t  mac2[WG_MAC_LEN];
+};
+_Static_assert(sizeof(struct wg_msg_initiation_hybrid) == 1348,
+               "wg_msg_initiation_hybrid must be 1348 bytes");
+
+/* Hybrid MessageResponse, 1 196 bytes: the sealed ML-KEM-768 ciphertext
+ * between the ephemeral and the empty payload. */
+struct __attribute__((packed)) wg_msg_response_hybrid {
+    uint8_t  message_type;        /* WG_MSG_RESPONSE = 2 */
+    uint8_t  reserved[3];         /* reserved[2] may carry WG_HS_RETRY_FLAG */
+    uint32_t sender_index;
+    uint32_t receiver_index;
+    uint8_t  ephemeral[WG_KEY_LEN];
+    uint8_t  encrypted_kem[WG_KEM_CT_LEN + WG_TAG_LEN];
+    uint8_t  encrypted_nothing[0 + WG_TAG_LEN];
+    uint8_t  mac1[WG_MAC_LEN];
+    uint8_t  mac2[WG_MAC_LEN];
+};
+_Static_assert(sizeof(struct wg_msg_response_hybrid) == 1196,
+               "wg_msg_response_hybrid must be 1196 bytes");
+
+#define WG_MSG_INIT_LEN          sizeof(struct wg_msg_initiation)
+#define WG_MSG_INIT_HYBRID_LEN   sizeof(struct wg_msg_initiation_hybrid)
+#define WG_MSG_RESP_LEN          sizeof(struct wg_msg_response)
+#define WG_MSG_RESP_HYBRID_LEN   sizeof(struct wg_msg_response_hybrid)
+
 /* --- Initial constants (lazy-initialized at first call) -------------- */
 
 /* INITIAL_CHAIN_KEY = BLAKE2s(WG_CONSTRUCTION).
@@ -83,6 +137,9 @@ _Static_assert(sizeof(struct wg_msg_response) == 92,
  * cache. Use wg_proto_init_constants() lazily via wg_*_chain_key/hash. */
 const uint8_t *wg_initial_chain_key(void);
 const uint8_t *wg_initial_hash(void);
+/* The same two values for WG_CONSTRUCTION_HYBRID. */
+const uint8_t *wg_initial_chain_key_hybrid(void);
+const uint8_t *wg_initial_hash_hybrid(void);
 
 /* --- Protocol helpers ------------------------------------------------- */
 

@@ -15,7 +15,7 @@ extern "C" {
 
 #define TINYLINK_VERSION_MAJOR 1
 #define TINYLINK_VERSION_MINOR 4
-#define TINYLINK_VERSION_PATCH 0
+#define TINYLINK_VERSION_PATCH 21
 
 /* String forms derived from the integer components above so a future
  * bump only touches the three #defines. Adjacent-string-literal
@@ -53,14 +53,14 @@ extern "C" {
  *      the old fixed "v=100" now gets a 400 there.
  *
  * Floor check (verify on every upstream-audit round): headscale main
- * enforces MinSupportedCapabilityVersion = 116 (= Tailscale v1.84) as of
- * 2d220b2e (audit 2026-10-28; 0.29.x releases still enforce 113; the
- * floor is "latest 10 minor versions" and moves with every capver regen)
- * and has no upper bound. Its capver table maps up to 148 (= v1.104).
+ * enforces MinSupportedCapabilityVersion = 123 (= Tailscale v1.86) as of
+ * the 2026-12-10 audit (116 on 2026-10-28; the floor is "latest 10 minor
+ * versions" and moves with every capver regen) and has no upper bound.
+ * Its capver table maps up to 152 (= v1.106).
  *
  * Value policy (owner): claim only a capver that maps to an even-minor
  * (stable) Tailscale release, never a sentinel from an odd -pre line.
- * 148 = v1.104 since round 1.3.0 (2026-10-28), every step honoured:
+ * 152 = v1.106 since 1.4.19 (2026-12-10), every step honoured:
  *   143  control stops sending conn25 attrs below it — nothing to do
  *        (CapMap / DNSConfig are skipped);
  *   144  client SENDS a TSMPDiscoKeyAdvertisement on every new keypair —
@@ -70,20 +70,46 @@ extern "C" {
  *        only, nothing to enforce; c2n is ignored like 127/128/138/142;
  *   147  Retry-After on /machine/register + /machine/map with upstream's
  *        exact rules (h2_retry_after.h);
- *   148  Node.StableTailnetID — an unknown key, skipped.
- * 149 (upstream CurrentCapabilityVersion as of f7c1b8e52, a sentinel
- * asking control to enable cache-network-maps on the odd 1.105-pre line)
- * is not claimed. Peers only gate on a remote's capver ≥ 121 (relay) and
- * ≥ 26 (DNS proxy). Bumping the value changes the Noise prologue hash,
- * so every bump requires a hardware A/B smoke against the live control
+ *   148  Node.StableTailnetID — an unknown key, skipped;
+ *   149  sentinel: asks control to send the cache-network-maps node
+ *        attribute — it arrives in our own CapMap, which is skipped;
+ *   150  app connectors in "magicip" mode handled as conn25 — n/a (no
+ *        app connector, DNSConfig skipped);
+ *   151  nodecap LogUploadAuth for authenticated log uploads — n/a (no
+ *        log upload);
+ *   152  the client supports hybrid post-quantum WireGuard handshakes —
+ *        implemented (wg_handshake.c, IKhfs + ML-KEM-768; selection per
+ *        peer in netmap.h tl_peer_wants_hybrid). This one is a promise
+ *        to every peer, not to control: a peer at >= 152 that sees 152
+ *        here drops our classical INITs. NEVER advertise >= 152 from a
+ *        build whose hybrid handshake is not working. Control tells the
+ *        peers our new Cap late (measured 2026-12-10: still 148 for them
+ *        35 minutes after it began advertising 152), and a peer answers
+ *        only the kind ITS netmap names: wg_netif probes the other kind
+ *        on unanswered attempts until the netmap's is confirmed
+ *        (wg_path.h wg_init_kind_hybrid, docs/PROTOCOL.md). The same
+ *        probe covers headscale before 0.29.8, which sends the viewer's
+ *        capver as every peer's Cap. Since 1.4.21 a change of this
+ *        value changes the node's DiscoKey (keys_disco.h), and control
+ *        sends the peers a node with a new DiscoKey at once (measured:
+ *        about 3 s after the boot); the probe stays for whatever that
+ *        does not cover.
+ * Peers otherwise gate on a remote's capver >= 121 (relay) and >= 26
+ * (DNS proxy). Bumping the value changes the Noise prologue hash, so
+ * every bump requires a hardware A/B smoke against the live control
  * plane per the repo's verify-regression rule. */
-#define TINYLINK_CAPVER 148
+#define TINYLINK_CAPVER 152
 
 #define TINYLINK_KEY_LEN 32
 
 /* The three Curve25519 identities a Tailscale node carries. They are
- * persisted in the encrypted NVS namespace "tl_keys" so they survive
- * reboots and re-authentications. */
+ * persisted in the NVS namespace "tl_keys" (in the clear, see
+ * docs/SECURITY-MODEL.md) so they survive reboots and
+ * re-authentications. The machine and node keys are the stored ones;
+ * the disco key is derived from the stored one and TINYLINK_CAPVER
+ * (keys_disco.h, 1.4.21): a firmware with another capver shows the
+ * tailnet another DiscoKey, which is what makes control hand the peers
+ * the new capver at once. */
 typedef struct {
     uint8_t machine_priv[TINYLINK_KEY_LEN]; /* ts2021 Noise IK static (M1)  */
     uint8_t machine_pub[TINYLINK_KEY_LEN];

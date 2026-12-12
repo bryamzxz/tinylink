@@ -24,6 +24,10 @@ static const uint8_t DISCO_V1_MAGIC[6] = {
  * downstream parsers; the demuxer is the gatekeeper. */
 #define WG_INIT_LEN       148
 #define WG_RESP_LEN        92
+/* The hybrid post-quantum handshake (Tailscale v1.106, wg_proto.h): the
+ * same two messages with a sealed ML-KEM-768 key / ciphertext inside. */
+#define WG_INIT_HYBRID_LEN 1348
+#define WG_RESP_HYBRID_LEN 1196
 #define WG_COOKIE_LEN      64
 #define WG_TRANSPORT_MIN   32   /* 16 B header + 16 B AEAD tag, empty payload */
 /* STUN per RFC 5389 §6: 20-byte header (msg_type 2 + length 2 + magic 4 +
@@ -83,9 +87,11 @@ wg_demux_kind_t wg_demux_classify(const uint8_t *buf, size_t len)
         return is_stun(buf, len) ? WG_DEMUX_STUN : WG_DEMUX_DISCARD;
     case MSG_INITIATION:   /* == STUN success / error response class */
         if (is_stun(buf, len)) return WG_DEMUX_STUN;
-        return (len == WG_INIT_LEN) ? WG_DEMUX_HANDSHAKE_INIT : WG_DEMUX_DISCARD;
+        return (len == WG_INIT_LEN || len == WG_INIT_HYBRID_LEN)
+               ? WG_DEMUX_HANDSHAKE_INIT : WG_DEMUX_DISCARD;
     case MSG_RESPONSE:
-        return (len == WG_RESP_LEN) ? WG_DEMUX_HANDSHAKE_RESP : WG_DEMUX_DISCARD;
+        return (len == WG_RESP_LEN || len == WG_RESP_HYBRID_LEN)
+               ? WG_DEMUX_HANDSHAKE_RESP : WG_DEMUX_DISCARD;
     case MSG_COOKIE_REPLY:
         return (len == WG_COOKIE_LEN) ? WG_DEMUX_HANDSHAKE_COOKIE : WG_DEMUX_DISCARD;
     case MSG_TRANSPORT:

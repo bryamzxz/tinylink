@@ -27,6 +27,8 @@
 esp_err_t ref_mapresp_parse(const char *json, size_t json_len, tl_netmap_t *out);
 
 static int stream_suite(void);
+static int test_nodecap(void);
+static int test_nodecap_patch(void);
 
 static const char *kStub =
 "{"
@@ -566,10 +568,376 @@ int main(void)
         printf("[peers/missing-colon-refused] OK\n");
     }
 
+    if (test_nodecap() != 0) return 1;
+    if (test_nodecap_patch() != 0) return 1;
     if (stream_suite() != 0) return 1;
 
     printf("ALL OK\n");
     return 0;
+}
+
+/* ======================================================================
+ * Capver 152 (round M27): Cap / CapMap → the WireGuard handshake kind.
+ * Upstream: node_backend.go peerUsesHybridHandshakes = peer.Cap >= 152 &&
+ * !peer.CapMap.Contains(disable-hybrid-handshakes); tl_nodecap.h has the
+ * parse rules these pin down.
+ * ==================================================================== */
+
+#define DISABLE_KEY "\"https://tailscale.com/cap/disable-hybrid-handshakes\""
+
+/* One peer object → the parsed peer (n_peers must be 1). */
+static int one_peer(const char *peer_json, tl_peer_t *out)
+{
+    static char js[16384];
+    static tl_netmap_t nm;
+    const int n = snprintf(js, sizeof(js), "{\"Peers\":[%s]}", peer_json);
+    if (n < 0 || (size_t)n >= sizeof(js)) return -1;
+    if (mapresp_parse(js, (size_t)n, &nm) != ESP_OK || nm.n_peers != 1) return -1;
+    *out = nm.peers[0];
+    return 0;
+}
+
+/* `peer_json` parses to cap / no_hybrid. */
+static int peer_is(const char *name, const char *peer_json, unsigned cap, bool no_hybrid)
+{
+    tl_peer_t p;
+    memset(&p, 0, sizeof(p));
+    if (one_peer(peer_json, &p) != 0 || p.id != 7 || p.cap != cap || p.no_hybrid != no_hybrid) {
+        printf("[%s] FAIL cap=%u no_hybrid=%d\n", name, (unsigned)p.cap, p.no_hybrid);
+        return 1;
+    }
+    printf("[%s] OK\n", name);
+    return 0;
+}
+
+static int test_nodecap(void)
+{
+    int f = 0;
+    /* Cap: a JSON integer; absent, null or malformed → 0 (classical). */
+    f |= peer_is("nodecap/cap-152", "{\"ID\":7,\"Cap\":152}", 152, false);
+    f |= peer_is("nodecap/cap-absent", "{\"ID\":7}", 0, false);
+    f |= peer_is("nodecap/cap-0", "{\"ID\":7,\"Cap\":0}", 0, false);
+    f |= peer_is("nodecap/cap-null", "{\"ID\":7,\"Cap\":null}", 0, false);
+    f |= peer_is("nodecap/cap-saturates", "{\"ID\":7,\"Cap\":123456789012345678901234567890}",
+                 65535, false);
+    f |= peer_is("nodecap/cap-65535", "{\"ID\":7,\"Cap\":65535}", 65535, false);
+    f |= peer_is("nodecap/cap-65536-saturates", "{\"ID\":7,\"Cap\":65536}", 65535, false);
+    static const char *const bad_caps[] = {
+        "\"152\"", "152.0", "1.52e2", "-152", "0152", "true", "[152]", "{\"v\":152}", "15x",
+    };
+    for (size_t i = 0; i < sizeof(bad_caps) / sizeof(bad_caps[0]); i++) {
+        char js[96], name[64];
+        snprintf(js, sizeof(js), "{\"ID\":7,\"Cap\":%s}", bad_caps[i]);
+        snprintf(name, sizeof(name), "nodecap/cap-malformed-%zu", i);
+        f |= peer_is(name, js, 0, false);
+    }
+    /* The last valid Cap wins; a malformed one after it leaves it. */
+    f |= peer_is("nodecap/cap-repeated-last-wins", "{\"ID\":7,\"Cap\":140,\"Cap\":152}", 152, false);
+    f |= peer_is("nodecap/cap-malformed-keeps-earlier", "{\"ID\":7,\"Cap\":152,\"Cap\":\"x\"}",
+                 152, false);
+
+    /* CapMap: presence of the key, whatever its value. */
+    f |= peer_is("nodecap/capmap-absent", "{\"ID\":7,\"Cap\":152}", 152, false);
+    f |= peer_is("nodecap/capmap-null", "{\"ID\":7,\"Cap\":152,\"CapMap\":null}", 152, false);
+    f |= peer_is("nodecap/capmap-empty", "{\"ID\":7,\"Cap\":152,\"CapMap\":{}}", 152, false);
+    f |= peer_is("nodecap/capmap-other-keys",
+                 "{\"ID\":7,\"Cap\":152,\"CapMap\":{\"suggest-exit-node\":null,"
+                 "\"https://tailscale.com/cap/funnel-ports?ports=443\":[]}}", 152, false);
+    static const char *const vals[] = {
+        "null", "[]", "[null]", "[\"x\",{\"a\":[1,2]}]", "\"yes\"", "0", "true", "{}",
+        "{\"nested\":{\"deeper\":[[[{\"x\":null}]]]}}",
+    };
+    for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) {
+        char js[256], name[64];
+        snprintf(js, sizeof(js), "{\"ID\":7,\"Cap\":152,\"CapMap\":{\"a\":1," DISABLE_KEY ":%s,"
+                                 "\"z\":null}}", vals[i]);
+        snprintf(name, sizeof(name), "nodecap/disable-key-value-%zu", i);
+        f |= peer_is(name, js, 152, true);
+    }
+    f |= peer_is("nodecap/disable-key-first",
+                 "{\"ID\":7,\"CapMap\":{" DISABLE_KEY ":null},\"Cap\":152}", 152, true);
+    /* Only a top-level key counts: not a value, not a nested key, not a
+     * look-alike; raw bytes, so an escaped spelling is not it (Go never
+     * escapes '/'). */
+    static const char *const not_it[] = {
+        "{\"x\":\"https://tailscale.com/cap/disable-hybrid-handshakes\"}",
+        "{\"x\":{" DISABLE_KEY ":null}}",
+        "{\"x\":[" DISABLE_KEY "]}",
+        "{\"https://tailscale.com/cap/disable-hybrid-handshakes2\":null}",
+        "{\"https://tailscale.com/cap/disable-hybrid-handshake\":null}",
+        "{\"HTTPS://tailscale.com/cap/disable-hybrid-handshakes\":null}",
+        "{\"disable-hybrid-handshakes\":null}",
+        "{\"https:\\/\\/tailscale.com\\/cap\\/disable-hybrid-handshakes\":null}",
+    };
+    for (size_t i = 0; i < sizeof(not_it) / sizeof(not_it[0]); i++) {
+        char js[256], name[64];
+        snprintf(js, sizeof(js), "{\"ID\":7,\"Cap\":152,\"CapMap\":%s}", not_it[i]);
+        snprintf(name, sizeof(name), "nodecap/not-the-key-%zu", i);
+        f |= peer_is(name, js, 152, false);
+    }
+    /* Malformed CapMap (Go would refuse the whole map): left out — no
+     * flag, the Cap stays (tl_nodecap.h: hybrid is the default when the
+     * map cannot be read). */
+    static const char *const bad_maps[] = {
+        "\"" "https://tailscale.com/cap/disable-hybrid-handshakes" "\"",
+        "[" DISABLE_KEY "]", "1", "true", "false",
+    };
+    for (size_t i = 0; i < sizeof(bad_maps) / sizeof(bad_maps[0]); i++) {
+        char js[256], name[64];
+        snprintf(js, sizeof(js), "{\"ID\":7,\"Cap\":152,\"CapMap\":%s}", bad_maps[i]);
+        snprintf(name, sizeof(name), "nodecap/capmap-malformed-%zu", i);
+        f |= peer_is(name, js, 152, false);
+    }
+    /* Repeated CapMap members, as encoding/json: an object merges into
+     * the map so far, null resets it, a malformed one is left out. */
+    f |= peer_is("nodecap/capmap-repeated-merges",
+                 "{\"ID\":7,\"Cap\":152,\"CapMap\":{" DISABLE_KEY ":null},\"CapMap\":{\"b\":null}}",
+                 152, true);
+    f |= peer_is("nodecap/capmap-repeated-null-resets",
+                 "{\"ID\":7,\"Cap\":152,\"CapMap\":{" DISABLE_KEY ":null},\"CapMap\":null}", 152, false);
+    f |= peer_is("nodecap/capmap-null-then-key",
+                 "{\"ID\":7,\"Cap\":152,\"CapMap\":null,\"CapMap\":{" DISABLE_KEY ":[]}}", 152, true);
+    f |= peer_is("nodecap/capmap-malformed-keeps-earlier",
+                 "{\"ID\":7,\"Cap\":152,\"CapMap\":{" DISABLE_KEY ":null},\"CapMap\":7}", 152, true);
+    /* A peer's legacy Capabilities list is not read (upstream folds it
+     * into the self node's CapMap only). */
+    f |= peer_is("nodecap/peer-capabilities-list-ignored",
+                 "{\"ID\":7,\"Cap\":152,\"Capabilities\":[" DISABLE_KEY "]}", 152, false);
+
+    /* A big CapMap: 300 members, values of every shape, the key last —
+     * found by one pass over the keys, nothing buffered beyond the
+     * element (≈ 620 of the 640 tokens). */
+    {
+        static char js[12000];
+        size_t o = (size_t)snprintf(js, sizeof(js), "{\"ID\":7,\"Cap\":160,\"CapMap\":{");
+        for (int i = 0; i < 300; i++) {
+            o += (size_t)snprintf(js + o, sizeof(js) - o, "\"k%d\":%s,", i,
+                                  (i % 3 == 0) ? "null" : (i % 3 == 1) ? "[]" : "1");
+        }
+        o += (size_t)snprintf(js + o, sizeof(js) - o, DISABLE_KEY ":null}}");
+        f |= peer_is("nodecap/big-capmap-key-last", js, 160, true);
+        /* Twenty more members: the Node is past SUB_MAX_TOKENS — skipped
+         * whole (logged), as any element too big to parse. */
+        o = (size_t)snprintf(js, sizeof(js), "{\"Peers\":[{\"ID\":7,\"Cap\":160,\"CapMap\":{");
+        for (int i = 0; i < 320; i++) o += (size_t)snprintf(js + o, sizeof(js) - o, "\"k%d\":null,", i);
+        o += (size_t)snprintf(js + o, sizeof(js) - o, DISABLE_KEY ":null}},{\"ID\":8,\"Cap\":152}]}");
+        static tl_netmap_t nm;
+        if (mapresp_parse(js, o, &nm) != ESP_OK || nm.n_peers != 1 || nm.peers[0].id != 8 ||
+            nm.peers[0].cap != 152 || nm.peers[0].no_hybrid) {
+            printf("[nodecap/capmap-over-token-budget-skips-node] FAIL n=%zu\n", nm.n_peers);
+            f = 1;
+        } else {
+            printf("[nodecap/capmap-over-token-budget-skips-node] OK\n");
+        }
+    }
+    /* Deeply nested values ahead of the key: jsmn_skip (depth-bounded)
+     * walks past them exactly — 64 levels in all, the most the splitter's
+     * extent scan takes (TL_JSPLIT_MAX_DEPTH). One more and the whole
+     * frame is refused as malformed, before and after this round. */
+    {
+        static char js[4096];
+        for (int deep = 30; deep <= 31; deep++) {
+            size_t o = (size_t)snprintf(js, sizeof(js), "{\"Peers\":[{\"ID\":7,\"Cap\":152,"
+                                                        "\"CapMap\":{\"deep\":");
+            for (int i = 0; i < deep; i++) o += (size_t)snprintf(js + o, sizeof(js) - o, "[{\"a\":");
+            o += (size_t)snprintf(js + o, sizeof(js) - o, "null");
+            for (int i = 0; i < deep; i++) o += (size_t)snprintf(js + o, sizeof(js) - o, "}]");
+            o += (size_t)snprintf(js + o, sizeof(js) - o, "," DISABLE_KEY ":null}},{\"ID\":8}]}");
+            static tl_netmap_t nm;
+            const esp_err_t e = mapresp_parse(js, o, &nm);
+            const int ok = deep == 30 ? e == ESP_OK && nm.n_peers == 2 && nm.peers[0].no_hybrid &&
+                                        nm.peers[0].cap == 152
+                                      : e == ESP_ERR_INVALID_RESPONSE;
+            printf("[nodecap/nested-%s] %s\n", deep == 30 ? "64-levels-skipped-exactly"
+                                                          : "65-levels-refuses-frame", ok ? "OK" : "FAIL");
+            if (!ok) f = 1;
+        }
+    }
+
+    /* The self node's CapMap is skipped unread, as upstream reads only the
+     * peer's (node_backend.go) — a disable key or a malformed value there
+     * changes nothing in the parse. */
+    {
+        static tl_netmap_t a, b;
+        static const char *const with =
+            "{\"Node\":{\"ID\":5,\"Addresses\":[\"100.64.0.5/32\"],\"Cap\":152,"
+            "\"Capabilities\":[" DISABLE_KEY "],\"CapMap\":{" DISABLE_KEY ":null,"
+            "\"log-upload-auth\":[\"tok-0123456789abcdef\"]},\"CapMap\":\"x\"}}";
+        static const char *const without =
+            "{\"Node\":{\"ID\":5,\"Addresses\":[\"100.64.0.5/32\"]}}";
+        const int ok = mapresp_parse(with, strlen(with), &a) == ESP_OK &&
+                       mapresp_parse(without, strlen(without), &b) == ESP_OK &&
+                       a.have_self && a.self_id == 5 && memcmp(&a, &b, sizeof(a)) == 0;
+        printf("[nodecap/self-capmap-skipped-unread] %s\n", ok ? "OK" : "FAIL");
+        if (!ok) f = 1;
+    }
+
+    /* The rule. */
+    {
+        tl_peer_t p;
+        memset(&p, 0, sizeof(p));
+        int ok = 1;
+        p.cap = 152;
+        ok &= tl_peer_hybrid_capable(&p) && tl_peer_wants_hybrid(&p, 152);
+        ok &= !tl_peer_wants_hybrid(&p, 151);      /* we advertise less: the peer expects classical */
+        ok &= !tl_peer_wants_hybrid(&p, 148);
+        ok &= tl_peer_wants_hybrid(&p, 65535);
+        p.cap = 151;
+        ok &= !tl_peer_hybrid_capable(&p) && !tl_peer_wants_hybrid(&p, 152);
+        p.cap = 0;
+        ok &= !tl_peer_wants_hybrid(&p, 152);
+        p.cap = 65535;
+        ok &= tl_peer_wants_hybrid(&p, 152);
+        p.no_hybrid = true;
+        ok &= !tl_peer_hybrid_capable(&p) && !tl_peer_wants_hybrid(&p, 152);
+        ok &= TL_HYBRID_MIN_CAPVER == 152u;
+        printf("[nodecap/rule-truth-table] %s\n", ok ? "OK" : "FAIL");
+        if (!ok) f = 1;
+    }
+    /* No growth: the new fields sit in padding. */
+    {
+        typedef struct {
+            uint64_t id; uint8_t a[32], b[32]; bool h; int d; size_t ne;
+            tl_endpoint_t e[TL_MAX_PEER_ENDPOINTS]; size_t na; tl_cidr_t c[TL_MAX_PEER_ADDRESSES];
+        } peer_before_t;
+        const int ok = sizeof(tl_peer_t) == sizeof(peer_before_t);
+        printf("[nodecap/tl_peer_t-same-size] %s\n", ok ? "OK" : "FAIL");
+        if (!ok) f = 1;
+    }
+    return f;
+}
+
+/* --- PeersChangedPatch Cap / CapMap (capver 152) ------------------------
+ * upstream map.go: `if pc.Cap != 0` → Cap replaced; `if pc.CapMap != nil`
+ * → CapMap replaced whole. JSON null / absent = nil = unchanged. */
+
+/* One PeersChangedPatch array → the frame (static, reused). */
+static const tl_netmap_t *patch_frame(const char *entries)
+{
+    static char js[2048];
+    static tl_netmap_t nm;
+    const int n = snprintf(js, sizeof(js), "{\"PeersChangedPatch\":[%s]}", entries);
+    if (n < 0 || (size_t)n >= sizeof(js) || mapresp_parse(js, (size_t)n, &nm) != ESP_OK) {
+        memset(&nm, 0x5a, sizeof(nm));
+    }
+    return &nm;
+}
+
+/* `entries` → exactly one kept patch for NodeID 7 with these Cap fields. */
+static int patch_is(const char *name, const char *entries, unsigned cap, bool has_cap_map,
+                    bool no_hybrid)
+{
+    const tl_netmap_t *nm = patch_frame(entries);
+    const tl_peer_patch_t *pc = &nm->patches[0];
+    if (nm->n_patches != 1 || nm->patches_overflow || pc->id != 7 || pc->cap != cap ||
+        pc->has_cap_map != has_cap_map || pc->no_hybrid != no_hybrid) {
+        printf("[%s] FAIL n=%zu cap=%u has=%d no=%d\n", name, nm->n_patches, (unsigned)pc->cap,
+               pc->has_cap_map, pc->no_hybrid);
+        return 1;
+    }
+    printf("[%s] OK\n", name);
+    return 0;
+}
+
+/* `entries` → nothing kept, no overflow. */
+static int patch_none(const char *name, const char *entries)
+{
+    const tl_netmap_t *nm = patch_frame(entries);
+    if (nm->n_patches != 0 || nm->patches_overflow) {
+        printf("[%s] FAIL n=%zu\n", name, nm->n_patches);
+        return 1;
+    }
+    printf("[%s] OK\n", name);
+    return 0;
+}
+
+static int test_nodecap_patch(void)
+{
+    int f = 0;
+    f |= patch_is("patchcap/cap", "{\"NodeID\":7,\"Cap\":152}", 152, false, false);
+    f |= patch_is("patchcap/capmap-with-key",
+                  "{\"NodeID\":7,\"CapMap\":{\"x\":[1]," DISABLE_KEY ":null}}", 0, true, true);
+    f |= patch_is("patchcap/capmap-without-key-clears",
+                  "{\"NodeID\":7,\"CapMap\":{\"suggest-exit-node\":null}}", 0, true, false);
+    f |= patch_is("patchcap/capmap-empty-clears", "{\"NodeID\":7,\"CapMap\":{}}", 0, true, false);
+    f |= patch_is("patchcap/cap-and-capmap",
+                  "{\"NodeID\":7,\"CapMap\":{" DISABLE_KEY ":[]},\"Cap\":160}", 160, true, true);
+    /* Unchanged: Cap 0 / null, CapMap null, absent — nothing to keep. */
+    f |= patch_none("patchcap/cap-0-unchanged", "{\"NodeID\":7,\"Cap\":0}");
+    f |= patch_none("patchcap/cap-null-unchanged", "{\"NodeID\":7,\"Cap\":null}");
+    f |= patch_none("patchcap/capmap-null-unchanged", "{\"NodeID\":7,\"CapMap\":null}");
+    f |= patch_none("patchcap/capmap-reset-by-null",
+                    "{\"NodeID\":7,\"CapMap\":{" DISABLE_KEY ":null},\"CapMap\":null}");
+    f |= patch_none("patchcap/online-lastseen-still-ignored",
+                    "{\"NodeID\":7,\"Online\":true,\"LastSeen\":\"2026-12-01T10:00:00Z\","
+                    "\"KeyExpiry\":\"2027-01-01T00:00:00Z\"}");
+    /* Malformed: that field unchanged (logged); the rest of the entry
+     * stands, an entry left with nothing is not kept. */
+    f |= patch_none("patchcap/cap-malformed-unchanged", "{\"NodeID\":7,\"Cap\":\"152\"}");
+    f |= patch_none("patchcap/capmap-malformed-unchanged",
+                    "{\"NodeID\":7,\"CapMap\":[" DISABLE_KEY "]}");
+    {
+        const tl_netmap_t *nm = patch_frame("{\"NodeID\":7,\"CapMap\":\"x\",\"Cap\":-1,\"DERPRegion\":3}");
+        const int ok = nm->n_patches == 1 && nm->patches[0].derp_region == 3 &&
+                       nm->patches[0].cap == 0 && !nm->patches[0].has_cap_map;
+        printf("[patchcap/malformed-rest-of-entry-kept] %s\n", ok ? "OK" : "FAIL");
+        if (!ok) f = 1;
+    }
+    f |= patch_is("patchcap/capmap-malformed-keeps-earlier",
+                  "{\"NodeID\":7,\"CapMap\":{" DISABLE_KEY ":null},\"CapMap\":true}", 0, true, true);
+    /* Same NodeID twice: later Cap / CapMap win, absent ones do not erase. */
+    f |= patch_is("patchcap/fold-later-wins",
+                  "{\"NodeID\":7,\"Cap\":150,\"CapMap\":{" DISABLE_KEY ":null}},"
+                  "{\"NodeID\":7,\"Cap\":152,\"CapMap\":{}}", 152, true, false);
+    f |= patch_is("patchcap/fold-absent-keeps",
+                  "{\"NodeID\":7,\"Cap\":152,\"CapMap\":{" DISABLE_KEY ":null}},"
+                  "{\"NodeID\":7,\"DERPRegion\":2},{\"NodeID\":7,\"CapMap\":null,\"Cap\":0}",
+                  152, true, true);
+    /* Cap-only entries count toward the per-frame cap now. */
+    {
+        const tl_netmap_t *nm = patch_frame(
+            "{\"NodeID\":1,\"Cap\":152},{\"NodeID\":2,\"Cap\":152},{\"NodeID\":3,\"CapMap\":{}},"
+            "{\"NodeID\":4,\"Cap\":152},{\"NodeID\":5,\"Cap\":152}");
+        const int ok = nm->n_patches == TL_MAX_PEER_PATCHES && nm->patches_overflow;
+        printf("[patchcap/cap-patches-count-toward-overflow] %s\n", ok ? "OK" : "FAIL");
+        if (!ok) f = 1;
+    }
+
+    /* Applied to a table peer (tinylink.c merge_peers' patch step) and the
+     * kind it gives, through a peer's life: v1.104 → upgraded to v1.106 →
+     * control's panic switch on → off → patches that change nothing. */
+    {
+        tl_peer_t p;
+        memset(&p, 0, sizeof(p));
+        p.id = 7;
+        p.cap = 148;
+        int ok = !tl_peer_wants_hybrid(&p, 152);
+        const tl_netmap_t *nm = patch_frame("{\"NodeID\":7,\"Cap\":152}");
+        ok &= tl_peer_patch_cap(&p, &nm->patches[0]) && p.cap == 152 && tl_peer_wants_hybrid(&p, 152);
+        ok &= !tl_peer_patch_cap(&p, &nm->patches[0]);          /* the same again: no change */
+        nm = patch_frame("{\"NodeID\":7,\"CapMap\":{" DISABLE_KEY ":null}}");
+        ok &= tl_peer_patch_cap(&p, &nm->patches[0]) && p.no_hybrid && p.cap == 152 &&
+              !tl_peer_wants_hybrid(&p, 152);
+        nm = patch_frame("{\"NodeID\":7,\"DERPRegion\":4}");     /* no Cap / CapMap: untouched */
+        ok &= !tl_peer_patch_cap(&p, &nm->patches[0]) && p.no_hybrid;
+        nm = patch_frame("{\"NodeID\":7,\"CapMap\":{\"other\":null}}");
+        ok &= tl_peer_patch_cap(&p, &nm->patches[0]) && !p.no_hybrid && tl_peer_wants_hybrid(&p, 152);
+        nm = patch_frame("{\"NodeID\":7,\"Cap\":151}");          /* a downgrade */
+        ok &= tl_peer_patch_cap(&p, &nm->patches[0]) && !tl_peer_wants_hybrid(&p, 152);
+        printf("[patchcap/apply-kind-transitions] %s\n", ok ? "OK" : "FAIL");
+        if (!ok) f = 1;
+    }
+    /* No growth. */
+    {
+        typedef struct {
+            uint64_t id; bool hk; uint8_t a[32]; bool hd; uint8_t b[32]; bool he; size_t ne;
+            tl_endpoint_t e[TL_MAX_PEER_ENDPOINTS]; int d;
+        } patch_before_t;
+        const int ok = sizeof(tl_peer_patch_t) == sizeof(patch_before_t);
+        printf("[patchcap/tl_peer_patch_t-same-size] %s\n", ok ? "OK" : "FAIL");
+        if (!ok) f = 1;
+    }
+    return f;
 }
 
 /* ======================================================================
@@ -702,7 +1070,12 @@ static void put_peer(sb_t *b, int i, int shape)
                       k ? "," : "", k == 7 ? "peerapi4" : "tcp", 22 + 1000 * k, svc[k]);
         sb_printf(b, "]");
     }
-    sb_printf(b, "},\"Created\":\"2025-11-%02dT08:%02d:00Z\",\"Cap\":%d,", 1 + i, 10 + i, 120 + i);
+    /* Capver 152 (round M27): v1.106 peers, a v1.104 phone, one peer
+     * control marks disable-hybrid, an exit-node suggestion on the router. */
+    static const int k_cap[6] = { 152, 152, 148, 152, 152, 151 };
+    sb_printf(b, "},\"Created\":\"2025-11-%02dT08:%02d:00Z\",\"Cap\":%d,", 1 + i, 10 + i, k_cap[shape]);
+    if (shape == 1) sb_printf(b, "\"CapMap\":{\"https://tailscale.com/cap/disable-hybrid-handshakes\":null},");
+    if (shape == 3) sb_printf(b, "\"CapMap\":{\"suggest-exit-node\":null},");
     if (shape == 3) sb_printf(b, "\"Tags\":[\"tag:router\",\"tag:server\"],\"PrimaryRoutes\":[\"192.168.10.0/24\"],");
     if (shape == 2) sb_printf(b, "\"LastSeen\":\"2026-10-28T22:%02d:41Z\",\"Online\":false,", 10 + i);
     else sb_printf(b, "\"Online\":true,");
@@ -824,6 +1197,23 @@ static void build_fixtures(void)
     fix_add("delta/derpmap", tmp, b.n);
     b.n = 0; sb_printf(&b, "{\"DERPMap\":"); put_derpmap(&b, 0); sb_printf(&b, "}");
     fix_add("delta/derpmap-without-16", tmp, b.n);
+    /* Capver 152 (round M27): a self node whose CapMap / Capabilities
+     * carry the disable key and a log-upload token (skipped unread), peers'
+     * Cap / CapMap in every shape the parser reads. */
+    fix_add_str("m27/self-capmap-skipped",
+        "{\"Node\":{\"ID\":5,\"Addresses\":[\"100.64.0.5/32\"],\"Cap\":152,"
+        "\"Capabilities\":[\"https://tailscale.com/cap/ssh\",\"https://tailscale.com/cap/disable-hybrid-handshakes\"],"
+        "\"CapMap\":{\"log-upload-auth\":[\"tok-0123456789abcdef\"],\"default-auto-update\":[true]}}}");
+    fix_add_str("m27/peer-capmap-shapes",
+        "{\"PeersChanged\":[{\"ID\":11,\"Cap\":152,\"CapMap\":{\"a\":[{\"x\":[1,{\"y\":null}]}],"
+        "\"https://tailscale.com/cap/disable-hybrid-handshakes\":[],\"b\":\"s\\\"}\"}},"
+        "{\"ID\":12,\"Cap\":160,\"CapMap\":null},{\"ID\":13,\"Cap\":\"152\",\"CapMap\":[1]},"
+        "{\"ID\":14,\"CapMap\":{},\"Cap\":99999}]}");
+    fix_add_str("m27/patch-cap-capmap",
+        "{\"PeersChangedPatch\":[{\"NodeID\":7004242,\"Cap\":152},"
+        "{\"NodeID\":7004243,\"CapMap\":{\"https://tailscale.com/cap/disable-hybrid-handshakes\":null,\"x\":[1]}},"
+        "{\"NodeID\":7004244,\"CapMap\":{}},{\"NodeID\":7004245,\"CapMap\":null,\"Online\":true},"
+        "{\"NodeID\":7004243,\"Cap\":\"153\",\"DERPRegion\":16}]}");
     /* The unit-test stubs above, as frames. */
     fix_add_str("stub/one-peer", kStub);
     fix_add_str("stub/expired-self",
@@ -984,6 +1374,10 @@ static int test_fixture_sizes(void)
         FAILF("[stream/initial-netmap] FAIL\n");
     /* Calibrated to the device: 179 tokens for the largest element, the
      * self node, which is also the largest in bytes. */
+    /* Capver 152: the handshake inputs of the four stored peers. */
+    if (nm.peers[0].cap != 152 || nm.peers[0].no_hybrid || nm.peers[1].cap != 152 ||
+        !nm.peers[1].no_hybrid || nm.peers[2].cap != 148 || nm.peers[3].no_hybrid)
+        FAILF("[stream/initial-netmap] FAIL capver-152 fields\n");
     if (st.tok_peak != 179 || st.elem_peak != g_initial_self_len ||
         g_initial_elem_max != g_initial_self_len)
         FAILF("[stream/initial-netmap] FAIL tokens=%d elem=%zu (self %zu, max %zu)\n",

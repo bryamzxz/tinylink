@@ -16,6 +16,7 @@ idf_component_register(
          "${T}/test_hkdf_noise.c" "${C}/hkdf_blake2s.c"
          "${T}/test_nacl_box.c" "${C}/nacl_box.c" "${C}/salsa20.c" "${C}/secure_zero.c"
          "${T}/test_wifi_psk.c" "psk_qemu.c"
+         "${T}/test_keccak.c" "${C}/keccak.c" "${T}/test_mlkem768.c"
     INCLUDE_DIRS "${C}" "${T}" "${M}"
     PRIV_REQUIRES freertos wpa_supplicant)
 # Host-suite idioms (unused helpers, %zu-free printf) are not errors here.
@@ -23,7 +24,7 @@ target_compile_options(${COMPONENT_LIB} PRIVATE
     -Wno-unused-function -Wno-format -Wno-unused-variable)
 foreach(pair "chacha20:test_chacha20" "aead:test_chacha20poly1305" "poly:test_poly1305"
              "blake2s:test_blake2s" "hkdf:test_hkdf_noise" "nacl:test_nacl_box"
-             "psk:test_wifi_psk")
+             "psk:test_wifi_psk" "keccak:test_keccak" "mlkem:test_mlkem768")
     string(REPLACE ":" ";" pair "${pair}")
     list(GET pair 0 short)
     list(GET pair 1 file)
@@ -38,4 +39,8 @@ set_property(SOURCE "${T}/test_nacl_box.c" APPEND PROPERTY COMPILE_DEFINITIONS
 set_property(SOURCE "fiat_a.c" "fiat_c.c" "${C}/curve25519.c" "${C}/chacha20.c"
     "${C}/chacha20poly1305.c" "${C}/poly1305_donna.c" "${C}/blake2s.c"
     "${C}/hkdf_blake2s.c" "${C}/salsa20.c" "${C}/nacl_box.c" "${C}/secure_zero.c"
+    "${C}/keccak.c" "${T}/test_mlkem768.c"
     APPEND PROPERTY COMPILE_OPTIONS -O2)
+# test_mlkem768.c includes crypto/mlkem768.c (its static arithmetic is
+# tested too), so that one TU is the ML-KEM code under test: -O2 above,
+# like the firmware island.

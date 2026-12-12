@@ -1647,6 +1647,9 @@ static bool merge_peers(const tl_netmap_t *nm)
             t->home_derp = pc->derp_region;
             changed = true;
         }
+        /* Capver 152: the peer's Cap / CapMap, the inputs of its
+         * handshake kind (netmap.h). */
+        if (tl_peer_patch_cap(t, pc)) changed = true;
     }
     /* `changed` only when a value actually moved: each true costs a
      * data-plane update + a prepunch round (one X25519 per endpoint). */

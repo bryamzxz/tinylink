@@ -18,6 +18,8 @@ int m_nacl(void);
 int m_xq(void);
 int m_psk(void);
 int m_psk_idf(void);
+int m_keccak(void);
+int m_mlkem(void);
 
 void app_main(void)
 {
@@ -31,6 +33,8 @@ void app_main(void)
         { "x25519",           m_xq },
         { "wifi_psk",         m_psk },
         { "wifi_psk_idf",     m_psk_idf },
+        { "keccak",           m_keccak },
+        { "mlkem768",         m_mlkem },
     };
     int failed = 0;
     for (size_t i = 0; i < sizeof(suites) / sizeof(suites[0]); i++) {

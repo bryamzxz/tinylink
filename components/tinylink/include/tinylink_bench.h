@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Bryam (bryamzxz)
 //
 // Opt-in micro-benchmarks for ChaCha20-Poly1305 AEAD and X25519
-// (CONFIG_TINYLINK_BENCH_AEAD) and the TLS handshake crypto
-// (CONFIG_TINYLINK_BENCH_TLS). Used as the baseline against which crypto
+// (CONFIG_TINYLINK_BENCH_AEAD), the TLS handshake crypto
+// (CONFIG_TINYLINK_BENCH_TLS) and ML-KEM-768 (CONFIG_TINYLINK_BENCH_MLKEM). Used as the baseline against which crypto
 // changes are measured; the symbols are absent unless enabled.
 
 #pragma once
@@ -36,6 +36,17 @@ esp_err_t tinylink_bench_x25519(void);
 esp_err_t tinylink_bench_tls(void);
 
 #endif /* CONFIG_TINYLINK_BENCH_TLS */
+
+#if CONFIG_TINYLINK_BENCH_MLKEM
+
+/* ML-KEM-768 (crypto/mlkem768.c): ACVP keygen KAT and Go's accumulated
+ * test (100 rounds) first, then cycles / µs per keygen, encaps and decaps
+ * (valid and invalid ciphertext), the stack depth of each call and a
+ * decaps timing probe over eight ciphertexts. ESP_FAIL if a KAT
+ * mismatched (the timings are then not printed). */
+esp_err_t tinylink_bench_mlkem(void);
+
+#endif /* CONFIG_TINYLINK_BENCH_MLKEM */
 
 #ifdef __cplusplus
 }

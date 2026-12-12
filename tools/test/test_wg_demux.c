@@ -43,6 +43,40 @@ int main(void) {
                        WG_DEMUX_DISCARD);
     }
 
+    /* The hybrid handshake's two messages (Tailscale v1.106): 1 348 and
+     * 1 196 bytes, the same type bytes; with the retry flag in the last
+     * reserved byte too. Nothing in between passes for a handshake. */
+    {
+        static uint8_t buf[1400];
+        memset(buf, 0, sizeof(buf));
+        buf[0] = 0x01;
+        fails += check("init/hybrid-1348", wg_demux_classify(buf, 1348),
+                       WG_DEMUX_HANDSHAKE_INIT);
+        fails += check("init/hybrid-1347", wg_demux_classify(buf, 1347),
+                       WG_DEMUX_DISCARD);
+        fails += check("init/hybrid-1349", wg_demux_classify(buf, 1349),
+                       WG_DEMUX_DISCARD);
+        fails += check("init/1196-is-the-response-size", wg_demux_classify(buf, 1196),
+                       WG_DEMUX_DISCARD);
+        buf[0] = 0x02;
+        fails += check("resp/hybrid-1196", wg_demux_classify(buf, 1196),
+                       WG_DEMUX_HANDSHAKE_RESP);
+        fails += check("resp/hybrid-1195", wg_demux_classify(buf, 1195),
+                       WG_DEMUX_DISCARD);
+        fails += check("resp/hybrid-1197", wg_demux_classify(buf, 1197),
+                       WG_DEMUX_DISCARD);
+        fails += check("resp/1348-is-the-init-size", wg_demux_classify(buf, 1348),
+                       WG_DEMUX_DISCARD);
+        buf[3] = 0x80;
+        fails += check("resp/hybrid-retry-flag", wg_demux_classify(buf, 1196),
+                       WG_DEMUX_HANDSHAKE_RESP);
+        /* A STUN magic at offset 4 of a response is its sender index. */
+        buf[3] = 0;
+        buf[4] = 0x21; buf[5] = 0x12; buf[6] = 0xa4; buf[7] = 0x42;
+        fails += check("resp/hybrid-index-looks-stun", wg_demux_classify(buf, 1196),
+                       WG_DEMUX_HANDSHAKE_RESP);
+    }
+
     /* MessageCookieReply (64 bytes, 0x03). */
     {
         uint8_t buf[64] = {0};

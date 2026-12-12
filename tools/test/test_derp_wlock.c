@@ -37,6 +37,7 @@
 #include <string.h>
 #include <sys/select.h>
 #include <sys/time.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 #include <time.h>
 
@@ -51,6 +52,8 @@ static uint32_t s_fed_max_ms = 1000;
 
 static int fake_select(int n, fd_set *r, fd_set *w, fd_set *e, struct timeval *tv);
 #define DERP_SELECT fake_select
+static int fake_setsockopt(int fd, int level, int name, const void *val, socklen_t len);
+#define DERP_SETSOCKOPT fake_setsockopt
 
 #include "derp_client.c"       /* -I components/tinylink/src */
 
@@ -198,6 +201,8 @@ struct esp_tls {
     uint32_t poll_ms;      /* SO_SNDTIMEO / SO_RCVTIMEO */
     bool     cut, freed;
     int      cuts, uaf, in_write, writes;
+    int      linger_sets, linger_on, linger_s;   /* SO_LINGER as last asked */
+    size_t   linger_rx_off;                      /* login bytes read by then */
     uint8_t  rec[REC_CAP];          /* mbedtls's out record */
     size_t   rec_len, rec_sent;     /* out_left = rec_len - rec_sent */
     uint8_t  wire[WIRE_CAP];        /* what went out after the login */
@@ -368,6 +373,28 @@ static void conn_unregister(conn_t *k)
     pthread_mutex_lock(&s_by_fd_m);
     if (s_by_fd[k->fd % FD_MAX_CONNS] == k) s_by_fd[k->fd % FD_MAX_CONNS] = NULL;
     pthread_mutex_unlock(&s_by_fd_m);
+}
+
+/* SO_LINGER on a fake conn is recorded; anything else goes to the real
+ * call, which fails on the fake fd as it always did. */
+static int fake_setsockopt(int fd, int level, int name, const void *val, socklen_t len)
+{
+    if (level == SOL_SOCKET && name == SO_LINGER && len == sizeof(struct linger)) {
+        pthread_mutex_lock(&s_by_fd_m);
+        conn_t *k = s_by_fd[fd % FD_MAX_CONNS];
+        pthread_mutex_unlock(&s_by_fd_m);
+        if (k != NULL && k->fd == fd) {
+            const struct linger *lg = (const struct linger *)val;
+            pthread_mutex_lock(&k->m);
+            k->linger_sets++;
+            k->linger_on = lg->l_onoff;
+            k->linger_s = lg->l_linger;
+            k->linger_rx_off = k->rx_off;
+            pthread_mutex_unlock(&k->m);
+            return 0;
+        }
+    }
+    return setsockopt(fd, level, name, val, len);
 }
 
 static int fake_select(int n, fd_set *r, fd_set *w, fd_set *e, struct timeval *tv)
@@ -814,6 +841,32 @@ static void test_close_idle(void)
     test_close(&z);
     fails += check_eq_int("idle/never-connected-no-take", tl.takes, 0);
     conn_destroy(&k);
+    client_free(&c);
+}
+
+/* Every conn asks for SO_LINGER {1, 0} once, before the first byte of the
+ * login is read (1.4.20: closed with frames the relay never acknowledged,
+ * the conn is aborted instead of left retransmitting them — on lwIP;
+ * here only the request is seen), and a reconnect asks again for its own
+ * socket. */
+static void test_abort_on_close(void)
+{
+    derp_client_t c;
+    conn_t k, k2;
+    fails += check_true("linger/login", setup(&c, &k, false, 0, true, LONG_POLL_MS), 0);
+    fails += check_eq_int("linger/asked-once", k.linger_sets, 1);
+    fails += check_eq_int("linger/on", k.linger_on, 1);
+    fails += check_eq_int("linger/zero-seconds", k.linger_s, 0);
+    fails += check_eq_int("linger/before-the-login", (int)k.linger_rx_off, 0);
+    test_close(&c);
+    conn_init(&k2, false, 0, true, LONG_POLL_MS);
+    fails += check_true("linger/reconnect", test_connect(&c, &k2), 0);
+    fails += check_eq_int("linger/reconnect-asked-once", k2.linger_sets, 1);
+    fails += check_eq_int("linger/reconnect-on-zero", k2.linger_on == 1 && k2.linger_s == 0, 1);
+    fails += check_eq_int("linger/old-conn-not-asked-again", k.linger_sets, 1);
+    test_close(&c);
+    conn_destroy(&k);
+    conn_destroy(&k2);
     client_free(&c);
 }
 
@@ -1381,6 +1434,7 @@ int main(void)
     test_close_cuts_stalled_writer();
     test_close_shutdown_refused();
     test_close_idle();
+    test_abort_on_close();
     test_close_grace();
     test_waiter_feeds_then_leaves();
     test_waiter_leaves_lock_held();

@@ -14,8 +14,11 @@
 // crash guard and restart mark over every reset reason, the go / no-go
 // of a boot, the warm session's state machine (seed, first-frame reset,
 // wait / confirm / restart, bound and age, failed start) and boots in a
-// row over a fake NVS and RTC, the age in the log line. Addresses are
-// RFC 5737, keys made up.
+// row over a fake NVS and RTC, the age in the log line; since round M27
+// the peer's handshake kind (capver 152): kept from the netmap, seeded
+// back, a record from before it read as classical and never rewritten
+// for nothing, a kind change written at once and taken in place. Addresses
+// are RFC 5737, keys made up.
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -117,7 +120,8 @@ static int rec_eq(const tl_warm_rec_t *a, const tl_warm_rec_t *b)
     }
     const tl_warm_peer_t *p = &a->peer, *q = &b->peer;
     if (p->id != q->id || memcmp(p->node_pub, q->node_pub, 32) || p->has_disco != q->has_disco ||
-        memcmp(p->disco_pub, q->disco_pub, 32) || p->n_addr != q->n_addr || p->n_ep != q->n_ep) {
+        memcmp(p->disco_pub, q->disco_pub, 32) || p->n_addr != q->n_addr || p->n_ep != q->n_ep ||
+        p->hybrid != q->hybrid) {
         return 0;
     }
     for (unsigned i = 0; i < p->n_addr; i++) {
@@ -213,9 +217,12 @@ static void test_text(void)
 
 /* ---- From / to the netmap ----------------------------------------------- */
 
+/* What wg_dataplane_start reads, the handshake kind as the rule gives it
+ * (the record keeps the kind, not the Cap). */
 static int peers_match(const tl_peer_t *a, const tl_peer_t *b)
 {
     if (a->id != b->id || memcmp(a->node_pub, b->node_pub, 32) ||
+        tl_peer_hybrid_capable(a) != tl_peer_hybrid_capable(b) ||
         a->has_disco_pub != b->has_disco_pub ||
         (a->has_disco_pub && memcmp(a->disco_pub, b->disco_pub, 32)) ||
         a->n_addresses != b->n_addresses || a->n_endpoints != b->n_endpoints) {
@@ -310,25 +317,27 @@ static void test_codec(void)
     for (size_t ns = 1; ns <= 2; ns++) {
         for (size_t na = 0; na <= 2; na++) {
             for (size_t ne = 1; ne <= 4; ne++) {
-                for (int disco = 0; disco <= 1; disco++) {
+                for (int disco = 0; disco <= 3; disco++) {   /* bit 1: hybrid (M27) */
                     tl_cidr_t self[2];
                     mk_self(self, ns);
-                    const tl_peer_t p = mk_peer(0xfedcba9876543210ull, 0x50,
-                                                disco ? 0xa0 : -1, k_peer_addrs, na, k_peer_eps, ne);
+                    tl_peer_t p = mk_peer(0xfedcba9876543210ull, 0x50,
+                                          (disco & 1) ? 0xa0 : -1, k_peer_addrs, na, k_peer_eps, ne);
+                    p.cap = (disco & 2) ? 152 : 148;
                     tl_warm_rec_t r, d;
                     tl_warm_rec_build(self, ns, &p, k_self_pub, k_ctl_pub, &r);
                     r.written = 0xA1B2C3D4u;
                     uint8_t b[TL_WARM_BLOB_MAX];
                     const size_t n = tl_warm_encode(&r, b, sizeof(b));
                     const size_t want = TL_WARM_HDR + 5 * (ns + na) + 6 * ne;
-                    all &= n == want && tl_warm_decode(b, n, &d) && rec_eq(&r, &d);
+                    all &= n == want && tl_warm_decode(b, n, &d) && rec_eq(&r, &d) &&
+                           d.peer.hybrid == ((disco & 2) != 0) && b[24] == disco;
                     if (n < smallest) smallest = n;
                     if (n > largest) largest = n;
                 }
             }
         }
     }
-    check("codec/round-trip-all-48-shapes", all);
+    check("codec/round-trip-all-96-shapes", all);
     check("codec/size-108..141", smallest == TL_WARM_BLOB_MIN && smallest == 108 &&
                                  largest == TL_WARM_BLOB_MAX && largest == 141);
 
@@ -356,7 +365,8 @@ static void test_codec(void)
         { "decode/n-addr-3",        22, 3 },
         { "decode/n-ep-0",          23, 0 },
         { "decode/n-ep-5",          23, 5 },
-        { "decode/unknown-flag",    24, 3 },
+        { "decode/unknown-flag",    24, 5 },
+        { "decode/unknown-flag-7",  24, 0x81 },
         { "decode/self-prefix-33",  TL_WARM_HDR + 4, 33 },
         { "decode/self-ip-0-8",     TL_WARM_HDR, 0 },
         { "decode/self-ip-127-8",   TL_WARM_HDR, 127 },
@@ -413,7 +423,7 @@ static void test_codec(void)
             m[21] = (uint8_t)(1 + rnd() % 2);
             m[22] = (uint8_t)(rnd() % 3);
             m[23] = (uint8_t)(1 + rnd() % 4);
-            m[24] = (uint8_t)(rnd() % 2);
+            m[24] = (uint8_t)(rnd() % 4);
         }
         if (tl_warm_decode(m, mn, &d)) {
             uint8_t again[TL_WARM_BLOB_MAX];
@@ -435,11 +445,16 @@ static void test_cold_equivalence(void)
     static const char *const e0[] = { "192.0.2.31:41641" };
     static const char *const a2[] = { "192.0.2.40/32" };
     static const char *const e2[] = { "198.51.100.40:41641", "192.0.2.41:41641" };
-    const tl_peer_t table[3] = {
+    tl_peer_t table[3] = {
         mk_peer(101, 0x10, 0x60, a0, 1, e0, 1),
         mk_peer(202, 0x20, 0x70, k_peer_addrs, 2, k_peer_eps, 4),
         mk_peer(303, 0x30, -1, a2, 1, e2, 2),
     };
+    /* Capver 152 (M27): a v1.104 peer, a v1.106 one, one control marks. */
+    table[0].cap = 148;
+    table[1].cap = 160;
+    table[2].cap = 152;
+    table[2].no_hybrid = true;
     int all = 1;
     for (size_t t = 0; t < 3; t++) {
         tl_warm_rec_t r;
@@ -464,7 +479,8 @@ static void test_cold_equivalence(void)
         tl_warm_seed(&d, &tt);
         all &= ns2 == 2 && np2 == 1 && sm.seeded && rtc.attempt == 1 &&
                strcmp(s2[0].str, self[0].str) == 0 && strcmp(s2[1].str, self[1].str) == 0 &&
-               peers_match(&p2[0], &table[t]);
+               peers_match(&p2[0], &table[t]) &&
+               tl_peer_wants_hybrid(&p2[0], 152) == (t == 1);
         /* …and the same netmap again confirms it. */
         tl_warm_rec_t again;
         tl_warm_rec_build(self, 2, &table[t], k_self_pub, k_ctl_pub, &again);
@@ -536,7 +552,7 @@ static void test_diff(void)
                                TL_WARM_D_ADDR | TL_WARM_D_SELF)));
     check("verdict/soft-only-ep-disco",
           (TL_WARM_HARD & (TL_WARM_D_EP | TL_WARM_D_DISCO)) == 0 &&
-          (TL_WARM_HARD | TL_WARM_D_EP | TL_WARM_D_DISCO) == 0xffu);
+          (TL_WARM_HARD | TL_WARM_D_EP | TL_WARM_D_DISCO) == (0xffu | TL_WARM_D_KIND));
 
     char s[112];
     check("diffstr/none", strcmp(tl_warm_diff_str(0, s, sizeof(s)), "") == 0);
@@ -1412,6 +1428,220 @@ static void test_boots(void)
     check("boots/hang-every-time-off", ok);
 }
 
+/* ---- The handshake kind (capver 152, round M27) ------------------------ */
+
+/* A record as the pre-M27 encoder wrote it (base 7a0d937's tl_warm.h,
+ * frozen): one self address, no peer address, one endpoint, DiscoKey,
+ * written 1700000000. */
+static const uint8_t k_pre_m18_blob[108] = {
+    0x01, 0x00, 0xf1, 0x53, 0x65, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+    0x88, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0x01, 0x00, 0x01,
+    0x01, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x40, 0x47, 0x4e,
+    0x55, 0x5c, 0x63, 0x6a, 0x71, 0x78, 0x7f, 0x86, 0x8d, 0x94, 0x9b, 0xa2,
+    0xa9, 0xb0, 0xb7, 0xbe, 0xc5, 0xcc, 0xd3, 0xda, 0xe1, 0xe8, 0xef, 0xf6,
+    0xfd, 0x04, 0x0b, 0x12, 0x19, 0x90, 0x97, 0x9e, 0xa5, 0xac, 0xb3, 0xba,
+    0xc1, 0xc8, 0xcf, 0xd6, 0xdd, 0xe4, 0xeb, 0xf2, 0xf9, 0x00, 0x07, 0x0e,
+    0x15, 0x1c, 0x23, 0x2a, 0x31, 0x38, 0x3f, 0x46, 0x4d, 0x54, 0x5b, 0x62,
+    0x69, 0xc0, 0x00, 0x02, 0x0a, 0x20, 0xcb, 0x00, 0x71, 0x07, 0xa9, 0xa2,
+};
+
+/* The netmap behind that blob, with the peer's Cap / CapMap. */
+static tl_warm_rec_t kind_rec(uint16_t cap, bool no_hybrid)
+{
+    tl_cidr_t self[2];
+    mk_self(self, 1);
+    tl_peer_t p = mk_peer(0x1122334455667788ull, 0x40, 0x90, NULL, 0, k_peer_eps, 1);
+    p.cap = cap;
+    p.no_hybrid = no_hybrid;
+    tl_warm_rec_t r;
+    tl_warm_rec_build(self, 1, &p, k_self_pub, k_ctl_pub, &r);
+    r.written = 1700000000u;
+    return r;
+}
+
+static int s_kind_writes;
+static int kind_write(const uint8_t *b, size_t n, const void *ctx)
+{
+    s_kind_writes++;
+    return fio_write(b, n, ctx);
+}
+
+static void test_kind(void)
+{
+    /* The peer's half of the rule, kept from the netmap and seeded back. */
+    static const struct { uint16_t cap; bool no; uint8_t want; } kp[] = {
+        { 0, false, 0 }, { 148, false, 0 }, { 151, false, 0 }, { 152, false, 1 },
+        { 160, false, 1 }, { 65535, false, 1 }, { 152, true, 0 }, { 0, true, 0 },
+    };
+    int all = 1, seeded = 1;
+    for (size_t i = 0; i < sizeof(kp) / sizeof(kp[0]); i++) {
+        tl_peer_t p = mk_peer(9, 0x41, 0x51, k_peer_addrs, 1, k_peer_eps, 1);
+        p.cap = kp[i].cap;
+        p.no_hybrid = kp[i].no;
+        tl_warm_peer_t w;
+        tl_warm_peer_from(&p, &w);
+        all &= w.hybrid == kp[i].want;
+        tl_peer_t back;
+        memset(&back, 0x77, sizeof(back));
+        tl_warm_peer_to(&w, &back);
+        seeded &= tl_peer_wants_hybrid(&back, 152) == tl_peer_wants_hybrid(&p, 152) &&
+                  !back.no_hybrid && back.cap == (kp[i].want ? TL_HYBRID_MIN_CAPVER : 0) &&
+                  !tl_peer_wants_hybrid(&back, 148);
+    }
+    check("kind/from-netmap", all);
+    check("kind/seeded-back-same-kind", seeded);
+
+    /* A record from before the round: classical, and the bytes a classical
+     * record is written as now — an upgrade has nothing to rewrite. */
+    tl_warm_rec_t d;
+    uint8_t b[TL_WARM_BLOB_MAX];
+    check("kind/pre-m18-blob-reads-classical",
+          tl_warm_decode(k_pre_m18_blob, sizeof(k_pre_m18_blob), &d) && d.peer.hybrid == 0 &&
+          d.peer.has_disco && d.written == 1700000000u &&
+          tl_warm_encode(&d, b, sizeof(b)) == sizeof(k_pre_m18_blob) &&
+          memcmp(b, k_pre_m18_blob, sizeof(b) < 108 ? sizeof(b) : 108) == 0);
+    int same = 1;
+    static const struct { uint16_t cap; bool no; } classical[] = {
+        { 0, false }, { 148, false }, { 151, false }, { 152, true }, { 65535, true },
+    };
+    for (size_t i = 0; i < sizeof(classical) / sizeof(classical[0]); i++) {
+        const tl_warm_rec_t r = kind_rec(classical[i].cap, classical[i].no);
+        same &= tl_warm_encode(&r, b, sizeof(b)) == 108 && memcmp(b, k_pre_m18_blob, 108) == 0 &&
+                tl_warm_diff(&d, &r) == 0;
+    }
+    check("kind/classical-record-same-bytes-as-pre-m18", same);
+    {
+        const tl_warm_rec_t h = kind_rec(152, false);
+        int diff_at = -1, n_diff = 0;
+        const size_t n = tl_warm_encode(&h, b, sizeof(b));
+        for (size_t k = 0; k < n && k < 108; k++) {
+            if (b[k] != k_pre_m18_blob[k]) { diff_at = (int)k; n_diff++; }
+        }
+        /* Only flags bit 1 — which the pre-M27 decoder refuses (`& ~1u`):
+         * a rollback boots cold once instead of sending a classical INIT. */
+        check("kind/hybrid-record-only-flag-bit-1", n == 108 && n_diff == 1 && diff_at == 24 &&
+                                                    b[24] == 0x03 && (b[24] & ~1u) != 0 &&
+                                                    tl_warm_decode(b, n, &d) && d.peer.hybrid == 1);
+    }
+
+    /* What differs, and what it does. */
+    const tl_warm_rec_t c = kind_rec(148, false), h = kind_rec(160, false);
+    check("kind/diff", tl_warm_diff(&c, &h) == TL_WARM_D_KIND && tl_warm_diff(&h, &c) == TL_WARM_D_KIND &&
+                       tl_warm_diff(&h, &h) == 0);
+    check("kind/verdict-hard-in-place", (TL_WARM_HARD & TL_WARM_D_KIND) &&
+                                        !(TL_WARM_RESTART & TL_WARM_D_KIND) &&
+                                        (TL_WARM_D_KIND & 0x3ffu & ~0xffu) == 0 &&
+                                        (TL_WARM_D_KIND & (TL_WARM_WHY_EXPIRED | TL_WARM_WHY_EMPTY)) == 0);
+    char str[112];
+    check("kind/diffstr", strcmp(tl_warm_diff_str(TL_WARM_D_KIND, str, sizeof(str)),
+                                 "peer handshake kind") == 0);
+    /* tinylink.c logs the in-place bits into a 112-B buffer. */
+    tl_warm_diff_str(TL_WARM_D_KEY | TL_WARM_D_DISCO | TL_WARM_D_KIND | TL_WARM_D_EP |
+                     TL_WARM_D_ADDR | TL_WARM_D_SELF, str, sizeof(str));
+    check("kind/diffstr-in-place-bits-fit-112",
+          strcmp(str, "peer NodeKey, peer DiscoKey, peer handshake kind, peer endpoints, "
+                      "peer addresses, self addresses") == 0);
+
+    /* Written only on change: the first boot after the upgrade, NVS
+     * holding a pre-M27 record. */
+    {
+        fake_io_t x;
+        memset(&x, 0, sizeof(x));
+        memcpy(x.b, k_pre_m18_blob, sizeof(k_pre_m18_blob));
+        x.n = sizeof(k_pre_m18_blob);
+        tl_warm_nvs_t m;
+        const tl_warm_io_t io = { fio_erase, fio_read, &x };
+        tl_warm_rtc_t rtc;
+        memset(&rtc, 0, sizeof(rtc));
+        tl_warm_rtc_verdict_t v;
+        int ok = tl_warm_load(&rtc, RST_SW, &m, &io, &v) == TL_WARM_LOAD_OK && m.valid;
+        s_kind_writes = 0;
+        /* A classical peer (v1.104, or v1.106 under the switch): nothing,
+         * minute after minute (no refresh: not fresh). */
+        for (int min = 1; min <= 90; min++) {
+            const tl_warm_rec_t r = kind_rec(min % 2 ? 148 : 152, (min % 2) == 0);
+            ok &= tl_warm_store(&m, &r, 1700000000u + 60u * (uint32_t)min, (int64_t)min * MIN_US,
+                                false, kind_write, &x) == 0;
+        }
+        check("kind/upgrade-classical-peer-no-write", ok && s_kind_writes == 0 &&
+                                                       memcmp(x.b, k_pre_m18_blob, 108) == 0);
+        /* The peer is v1.106: the kind moved — written at the next
+         * housekeeping, once. */
+        const tl_warm_rec_t hy = kind_rec(152, false);
+        ok = tl_warm_store(&m, &hy, 1700006000u, 100 * MIN_US, false, kind_write, &x) == 1 &&
+             tl_warm_store(&m, &hy, 1700006060u, 101 * MIN_US, false, kind_write, &x) == 0 &&
+             s_kind_writes == 1 && tl_warm_decode(x.b, x.n, &d) && d.peer.hybrid == 1 &&
+             x.b[24] == 0x03;
+        check("kind/upgrade-hybrid-peer-written-once", ok);
+        /* Control's switch, minutes later: not held back like a soft
+         * change after the boot's first write. */
+        const tl_warm_rec_t off = kind_rec(152, true);
+        ok = tl_warm_store(&m, &off, 1700006120u, 102 * MIN_US, false, kind_write, &x) == 1 &&
+             s_kind_writes == 2 && tl_warm_decode(x.b, x.n, &d) && d.peer.hybrid == 0 &&
+             memcmp(x.b + 1, k_pre_m18_blob + 1, 4) != 0;   /* new `written` */
+        check("kind/flip-written-at-once", ok);
+    }
+
+    /* The warm session started from the record meets the netmap: a kind
+     * change confirms in place (the update hands the data plane the
+     * netmap's Cap / CapMap), it never restarts. */
+    {
+        rig_t g;
+        unsigned why = 0;
+        rig_start(&g, true, 100);   /* mk_rec: Cap 0 → classical */
+        tl_warm_sm_frame(&g.sm, &g.t);
+        tl_warm_rec_t n = g.rec;
+        n.peer.hybrid = 1;
+        check("kind/sm-classical-record-hybrid-netmap-confirms",
+              rig_netmap(&g, &n, true, false, false, &why) == TL_WARM_ACT_CONFIRM &&
+              why == TL_WARM_D_KIND && !g.sm.restart && g.sm.state == TL_WARM_ST_CONFIRMED);
+        rig_start(&g, true, 100);
+        g.rec.peer.hybrid = 1;
+        tl_warm_sm_frame(&g.sm, &g.t);
+        n = g.rec;
+        n.peer.hybrid = 0;
+        n.peer.ep[0].port++;
+        check("kind/sm-hybrid-record-switch-on-confirms",
+              rig_netmap(&g, &n, true, false, false, &why) == TL_WARM_ACT_CONFIRM &&
+              why == (TL_WARM_D_KIND | TL_WARM_D_EP) && !g.sm.restart);
+    }
+
+    /* Boots in a row across the upgrade: boot 1 warm from the pre-M27
+     * record (classical INIT, as the peer still expects of a node it saw at
+     * capver 148), the netmap says hybrid → in place, stored once; boot 2
+     * warm hybrid from the start, confirmed, nothing written. */
+    {
+        wdev_t dv;
+        bool settled = false;
+        dev_init(&dv);
+        memcpy(dv.x.b, k_pre_m18_blob, sizeof(k_pre_m18_blob));
+        dv.x.n = sizeof(k_pre_m18_blob);
+        dv.clock = 1700000100u;
+        dev_boot(&dv, RST_SW);
+        /* What wg_dataplane_start was seeded with (dev_warm's first frame
+         * has emptied the tables since, as the netmap's does). */
+        tl_peer_t seed;
+        int ok = dv.lr == TL_WARM_LOAD_OK && dev_warm(&dv) == TL_WARM_GO;
+        tl_warm_peer_to(&dv.m.rec.peer, &seed);
+        ok &= seed.id == 0x1122334455667788ull && !tl_peer_wants_hybrid(&seed, 152);
+        const tl_warm_rec_t now = kind_rec(152, false);
+        ok &= dev_netmap(&dv, &now) == TL_WARM_ACT_CONFIRM && !dv.sm.restart;
+        ok &= dev_persist(&dv, &now, &settled) == 1 && settled && dv.x.b[24] == 0x03;
+        check("kinds/boot-1-classical-init-netmap-hybrid-stored", ok);
+        dev_boot(&dv, RST_SW);
+        uint8_t snap[TL_WARM_BLOB_MAX];
+        memcpy(snap, dv.x.b, dv.x.n);
+        const size_t snap_n = dv.x.n;
+        ok = dv.lr == TL_WARM_LOAD_OK && dev_warm(&dv) == TL_WARM_GO;
+        tl_warm_peer_to(&dv.m.rec.peer, &seed);
+        ok &= tl_peer_wants_hybrid(&seed, 152) && !tl_peer_wants_hybrid(&seed, 148) &&
+             dev_netmap(&dv, &now) == TL_WARM_ACT_CONFIRM &&
+             dev_persist(&dv, &now, &settled) == 0 && settled &&
+             dv.x.n == snap_n && memcmp(dv.x.b, snap, snap_n) == 0;
+        check("kinds/boot-2-hybrid-init-confirmed-no-write", ok);
+    }
+}
+
 /* ---- The peer's DiscoKey in an update ---------------------------------- */
 
 static void test_disco_delta(void)
@@ -1466,6 +1696,7 @@ int main(void)
     test_go();
     test_sm();
     test_boots();
+    test_kind();
     test_disco_delta();
     test_misc();
     if (s_fails) {

@@ -60,6 +60,20 @@ the sensor logs in CHANGELOG.md.
   for the 30-s RX-stale. Seen in the 1.4.0 soak after a ~70-s outage of
   the collector: a rekey answered via DERP, then 45 s with nothing from
   the peer, the RX-stale rekey at 30 s, answered on its 4th try.
+- **A relay that goes silent takes 120 s to be declared dead**
+  (`CONFIG_TINYLINK_STREAM_IDLE_TIMEOUT_S`), then the reconnect backoff:
+  on the DERP-only path the tunnel is down for all of it (1.4.19 soak:
+  about 3 min without the tunnel, twice; the blackhole A/B of 1.4.20:
+  119–120 s to the close). The RX-stale rekey notices at 30 s and its
+  INITs go unanswered through the same relay; it could tell the
+  supervisor to try a fresh connection sooner.
+- **The control connection still closes the old way** (no
+  `SO_LINGER {1, 0}`, 1.4.20 did the relay's): closed dead with data
+  unacknowledged, its PCB retransmits until `TCP_MAXRTX` (19 min at the
+  1.5-s RTO floor, over an hour seen on the relay). It mostly receives,
+  so what is left is a FIN or one request, not a send buffer of frames.
+  Before applying the option there, check that nothing written right
+  before `conn_teardown` must still arrive.
 - **Warm start, second iteration.** On the sensor (1.4.0, 7 warm boots)
   got-ip → session up was median 1.55 s / mean 2.34 s, against
   2.17–2.20 / 2.49–2.74 s for 18 cold boots. In 4 of 7 the peer answered
@@ -100,13 +114,127 @@ the sensor logs in CHANGELOG.md.
   the peers (end to end, inside DERP). A hybrid X25519MLKEM768 for TLS
   needs TLS 1.3 (compiled out today) and an ML-KEM implementation
   (mbedTLS 3.6 has none). Noise and WireGuard are Tailscale's protocol:
-  post-quantum there follows upstream.
+  post-quantum there follows upstream, and upstream has started with
+  WireGuard — done here too (next item). Control's Noise IK is still
+  X25519 in v1.106.
+- **Hybrid WireGuard handshake: done (1.4.5 – 1.4.19).** The device
+  advertises capver 152 and handshakes
+  `Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s` with every peer
+  at ≥ 152 (`docs/PROTOCOL.md`, `docs/SECURITY-MODEL.md`). What it left
+  open:
+  - **Still X25519 only**, all of it upstream's to change: the control
+    protocol's Noise IK (a recording gives the netmap and, on a first
+    registration, the auth key), WireGuard's authentication and the
+    sealed static, DISCO. Upstream gives no date for refusing classical
+    handshakes; `disable-hybrid-handshakes` is its temporary rollout
+    switch, and control can hold a pair classical with it.
+  - **TLS (outer layer).** X25519MLKEM768 needs TLS 1.3, compiled out
+    today; the ML-KEM it needs is now in-tree, but mbedTLS 3.6 cannot be
+    handed an external group. Follows the IDF's mbedTLS.
+  - **A hybrid response that the direct path fragments** is lost (IP
+    reassembly is off) and recovered through DERP by the flagged retry,
+    5 s later. Never seen on the sensor; if a path shows it, the cure is
+    reassembly for that one size, not a smaller handshake.
+  - **Options measured or estimated and not taken** (owner picks; QEMU
+    instruction counts unless marked, baseline keygen 780 025 and decaps
+    895 483):
+    - `keccak_f1600` in IRAM: 1.7 KB of IRAM. The chip runs keygen in
+      3.98 ms and decaps in 4.51 ms from flash with the cache warm; what
+      IRAM would save was not measured.
+    - Seed-only decapsulation key (64 B instead of 2 400 B, −2.3 KiB of
+      `.bss`): every decapsulation then regenerates the key, ≈ 1.68 M
+      instructions instead of 0.90 M (Est.).
+    - The three working polynomials at 12 bits: −384 B of RAM, +5–10 k
+      instructions (Est.).
+    - Precomputed ζ products for ŝ (+768 B, −4.6 k per decaps), 32-bit
+      accumulators with lazy reduction (+512 B, −6 k), a block buffer
+      for the matrix sampler (+228 B, ≈ −3 %): each under 1–3 % (Est.).
+    - Hand-written assembly for `keccak_f1600`: ≈ 556 instructions per
+      round now against ≈ 515 essential — 3–5 % of a handshake's
+      ML-KEM (Est.).
+    - `-Os` for the two files: −705 B of flash, keygen +10.3 %, decaps
+      +12.4 % (measured).
+    - A stack burn after each handshake, for what the compiler spills
+      (measured residue in `crypto/keccak.h`, `SECURITY-MODEL.md`): one
+      zeroing of the handshake's stack depth per handshake; today no
+      crypto in the tree does it.
+  - **Control tells a peer a node's new capver when that peer reopens
+    its own map stream, not before** (2026-12-10/11, Tailscale's
+    control, the sensor's 148 → 152). The MapRequests carried 152 from
+    the first boot (lite and stream, HTTP 200). A v1.106 workstation on
+    the tailnet kept reading `Cap: 148` for the sensor for over two
+    hours and read 152 at its first poll after its tailscaled had lost
+    and reopened the stream; the collector answered only the classical
+    handshake for six hours and the hybrid one in 0.44 s on its return
+    from the nightly restart. In between the probe in `wg_netif` held
+    the pair on the classical handshake (5 s late at every rekey, the
+    third INIT of a cold burst). With a peer that never reconnects the
+    window does not close. **Closed in 1.4.21**: tried on the sensor
+    (2026-12-11), a `Hostinfo.Services` entry is not passed on to the
+    peers at all and a capver change alone waits for a general refresh
+    (275–989 s), but a node with a new DiscoKey goes to every peer in
+    about 3 s — so the DiscoKey is now derived from the NVS key and the
+    capver (`keys_disco.h`, CHANGELOG 1.4.21). What that left:
+    - **The peer's own INIT goes unanswered.** A v1.106 peer that sees
+      our DiscoKey change keeps the session and sends an INIT of its
+      own with its next packet (`ScheduleHandshakeOnUserSend`); tinylink
+      is initiator-only, so the peer retries every 5 s (wireguard-go's
+      timers: about 3 hybrid INITs of 1 348 B, dropped here unread and
+      unlogged) and each retry cancels its pending keepalive, until our
+      doubt test, 12 s after its last keepalive, replaces the session
+      (25–31 s after the reset, in each of the four boots that showed a
+      new DiscoKey and got a session). Taking the peer's INIT as the signal to
+      start ours would end it at the first one. Not done: once per
+      capver change, ≈ 2.7 KB of reception and one ping saved, against
+      a new way for an unauthenticated datagram (mac1 is keyed with our
+      public key) to make the device handshake.
+    - **Telemetry through that window, seen from the collector.** The
+      device log and upstream's code say the session carries data all
+      along (the peer does not drop its keys); nobody has counted the
+      samples on the collector's side.
+    - **headscale.** A DiscoKey change is a peer change there too
+      (`PeerChangeFromMapRequest`); not measured.
+  - **A 4.3-s stall inside the initial netmap body**, once (first boot
+    at capver 152, 27.6 KB body, stalled at 20 KB; 1.0 s in the three
+    boots after it and in the 148 boots). Not reproduced; the body
+    timing line is there to catch it again.
+  - **The first wait of `wg_rx`** was the 5-s cap, so the 2-s quick
+    retry of a cold handshake went out at 5 s on boots where nothing
+    arrived in between (DERP-only path). Fixed in 1.4.19; the same slip
+    remains for a cold INIT kicked from another task while `wg_rx`
+    already sleeps (peer re-login, kind change): up to 5 s instead
+    of 2.
+  - **The warm record and `disable-cache-network-maps`.** Capver ≥ 149
+    asks control for the `cache-network-maps` attribute; upstream's
+    client caches netmaps on disk under it and has a
+    `disable-cache-network-maps` attribute to turn that off. tinylink's
+    warm-start record (one peer, in NVS) predates both and reads
+    neither.
 - **NIST IR 8547 calendar.** The 2024 draft deprecates the 112-bit
   parameters (RSA-2048) after 2030 and disallows classical RSA / ECDSA
   after 2035. The owner reports that the final (2026-10-27) deprecates
   P-256 and RSA-3072 after 2030 as well; check the published text. When
   the WebPKI chains move (ML-DSA, new hierarchies), the client must
   verify them: TLS stack and certificate bundle update.
+
+## Identity keys (`keys.c`, found by the review of 1.4.21, older than it)
+
+- **A stored key longer than 32 bytes stops every boot.**
+  `nvs_get_blob` answers `ESP_ERR_NVS_INVALID_LENGTH` when the blob
+  does not fit the buffer, and `load_one` takes that for a hard NVS
+  fault (no regeneration, `tinylink_init` fails) — the "wrong size →
+  regenerate" its comment promises holds for shorter blobs only.
+  Reproduced on the host over the in-memory NVS of `test_keys_load`.
+  Needs a blob nobody writes today (corruption, a foreign tool).
+- **A half-regenerated machine / node pair can stay.** IDF's
+  `nvs_set_blob` writes at once and `nvs_commit` has nothing left to
+  do. With the machine key missing and the node key present, the new
+  machine key is written, and if the node write then fails (NVS full,
+  power cut) the next boot loads both as good: a new machine key with
+  the old node key, the mix `keys_regen.h` exists to prevent (headscale
+  refuses it for good). Reproduced the same way. A fix writes the pair
+  as one blob, or the node key first under a marker. It writes NVS on
+  the production sensor: needs the owner's OK.
 
 ## Wi-Fi
 
@@ -139,3 +267,29 @@ the sensor logs in CHANGELOG.md.
   instead of waiting for them on the sensor: Wi-Fi drops, WAN stalls,
   DERP and control restarts, flash and heap pressure. Deferred on
   2026-10-29. Needs the QEMU above.
+- **What the collector's outages of 2026-12-11/12 showed** (the sensor's
+  only peer down for 7 h 47 min, then restarting several times in ten
+  minutes; logs `soak1420b_*`, `disco_20261212_T1_*`, `outage_cand_*`):
+  no panic or reset, free heap 148–150 KB with the largest block
+  unchanged for the whole outage, the relay and the map stream up
+  throughout, and after a restart of the peer the session back 110 ms
+  after the netmap update that followed its return (69 s after the
+  first handshake it left unanswered).
+  Open from it:
+  - **The retry rate never falls.** 12 INITs 5 s apart, 30 s off, for
+    as long as the peer is away: 3 690 INITs in 7 h 47 min, 1 537 of
+    them the probe's classical ones — a hybrid INIT is 1 348 B, by the
+    direct path and the relay. Upstream does the same while there is
+    data to send. Control says the peer is offline (the netmap's
+    `Online`), and its update is what brought the session back: a
+    slower rate while it says so is an option, with the cost that a
+    peer control wrongly calls offline is found later.
+  - **A warning per attempt.** 13 053 warning lines in that outage:
+    `telemetry: sendto failed` at every sample (5 358) and `wg_netif:
+    sendto: errno=-1` at every INIT (3 689). The second is the
+    collector's first endpoint, an address inside 100.64.0.0/10 that
+    the sensor cannot reach by its Wi-Fi; whether upstream ever sends
+    to such an endpoint has not been read.
+  - **A dead peer still gets the samples of the first minute.** Until
+    the rekey gives up (12 attempts, 60 s) telemetry goes out under the
+    old keys and is logged as sent.

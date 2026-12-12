@@ -957,6 +957,86 @@ static inline bool wg_init_fresh_due(int64_t now, int64_t init_us)
     return wg_timer_due(now, init_us, (int64_t)WG_INIT_FRESH_AFTER_MS * 1000LL);
 }
 
+/* The hybrid handshake's retry flag (WG_HS_RETRY_FLAG): is the INIT
+ * about to be built a retry in wireguard-go's sense? Its retransmit
+ * timer calls SendHandshakeInitiation(isRetry = true); the first INIT of
+ * a handshake, of a new burst after its give-up, or towards a new static
+ * key is not one (timers.go expiredRetransmitHandshake). Here: an
+ * attempt of this handshake — the rekey's while a session is up, the
+ * cold one's otherwise — was already counted. Every builder counts its
+ * attempt after the build, and the counters restart at 0 on success, at
+ * a burst's give-up and on a new peer key; a change of the netmap's kind
+ * moves them too (wg_init_attempt_after_kind_change): the cold
+ * handshake's next INIT is then flagged, which only asks the peer to
+ * answer on both paths. (1.4.17, 1.4.19) */
+static inline bool wg_init_is_retry(bool session_up, int rekey_attempt,
+                                    int handshake_attempt)
+{
+    return (session_up ? rekey_attempt : handshake_attempt) > 0;
+}
+
+/* Which handshake the INIT of attempt `attempt` (0-based, the counter
+ * wg_init_is_retry reads) speaks: hybrid (true) or classical.
+ *
+ * `rule_hybrid` is upstream's rule on our netmap (netmap.h
+ * tl_peer_wants_hybrid). The responder applies the same rule to its own
+ * netmap and drops an INIT of the other kind, silently — and the two
+ * netmaps are not the same instant of control's state. Measured on the
+ * sensor (1.4.19, 2026-12-10): 5.5 minutes after it started advertising
+ * capver 152, control was still handing its peers Cap 148, so the peer
+ * dropped every hybrid INIT while our netmap said "hybrid" (63 attempts,
+ * no session). An initiator-only node cannot see the peer's netmap; it
+ * can only see that nobody answers.
+ *
+ * So until a handshake of the rule's kind has completed with this peer
+ * (`confirmed`), some attempts speak the other kind:
+ *   rekey (`session_up`):  0 rule, 1 other, 2 rule, 3 other, ...
+ *   cold handshake:        0 rule, 1 rule, 2 other, 3 rule, 4 other, ...
+ * A rekey asks for the netmap's kind first — that is how a pair held
+ * classical by a lagging netmap turns hybrid, at the first rekey after
+ * the peer is told — and has the old keys to live on meanwhile. A cold
+ * burst keeps its quick second INIT (WG_FIRST_RETRY_MS, for an answer
+ * lost at boot) for the netmap's kind and probes from the third.
+ * Once confirmed — the peer's netmap provably agrees with ours — the
+ * rule alone decides, as upstream. The caller withdraws the
+ * confirmation at start, on a rule change, on a new peer key and when a
+ * cold burst exhausts its budget; it survives a rekey that gives up, so
+ * the cold burst after a bad-path episode spends every attempt on the
+ * kind that is known to work.
+ *
+ * What this can and cannot do: the session is always of a kind the
+ * responder's own control data names for us at that moment — it answers
+ * no other. While that is "classical" upstream would have no session at
+ * all and we have a classical one, as every session was before capver
+ * 152; whoever can delay control's updates to the peer can stretch that
+ * window, and control itself can hold it open (its trust model,
+ * SECURITY-MODEL.md). An attacker on the path who drops our hybrid INITs
+ * obtains a classical INIT that the peer drops, and a classical INIT
+ * carries nothing a hybrid one does not (static and timestamp sealed
+ * under X25519-derived keys in both).
+ * `can_hybrid`: this build advertises capver >= 152; below it the peer
+ * never expects hybrid from us and there is nothing to probe.
+ * (1.4.19) */
+static inline bool wg_init_kind_hybrid(bool rule_hybrid, bool can_hybrid,
+                                       bool confirmed, bool session_up,
+                                       int attempt)
+{
+    if (!can_hybrid) return false;
+    const int k = session_up ? attempt : attempt - 1;
+    if (confirmed || k <= 0 || (k & 1) == 0) return rule_hybrid;
+    return !rule_hybrid;
+}
+
+/* The attempt counters after the netmap's kind changed, so that the
+ * next INIT speaks the new kind: a rekey starts over (attempt 0); a cold
+ * handshake that has sent an INIT continues at attempt 1 — the new
+ * kind, on the quick-retry clock if that INIT was the burst's first —
+ * and one that has not sent any stays at 0. */
+static inline int wg_init_attempt_after_kind_change(bool session_up, int attempt)
+{
+    return (session_up || attempt == 0) ? 0 : 1;
+}
+
 #ifdef __cplusplus
 }
 #endif

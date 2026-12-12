@@ -7,6 +7,728 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### The 1.4.x work line — toward 1.6.0: the post-quantum handshake of Tailscale v1.106
+
+On 2026-12-02 the NSA advised owners, operators and vendors of US
+National Security Systems to "immediately accelerate the transition to
+post-quantum cryptography": frontier AI companies (Tailscale's reading
+of the release: "frontier AI labs") had disclosed to the US government
+"recent discoveries that impact the security of some cryptographic
+systems currently in use" — which ones was not said — on top of the standing
+concern that "adversaries are already collecting encrypted information
+to decrypt once the capabilities become available". Its actions:
+inventory the public-key dependencies, firmware validation included;
+put quantum-resistant firmware signatures and hardware roots of trust
+first; require CNSA 2.0; keep processing power and memory in reserve
+for algorithm changes ("cryptographic agility").
+
+The same day Tailscale shipped **v1.106** (capability version 152):
+WireGuard handshakes between two v1.106 nodes add an ephemeral
+ML-KEM-768 key agreement to the X25519 one, a Noise IKhfs hybrid, so a
+recorded session stays closed unless both are broken. Which handshake a
+pair uses comes from the netmap (the peer's capver ≥ 152 and no
+`disable-hybrid-handshakes` node capability), a responder drops the
+kind it does not expect, and control's Noise IK and TLS are unchanged.
+
+tinylink 1.4.0 advertises capver 148 and keeps the classical handshake
+with every peer: nothing broke, and the sensor's tunnel is what a
+"harvest now, decrypt later" recording would open first. This line
+brings the device to capver 152, one step per version (1.4.1, 1.4.2,
+…), each measured; the release after it is **1.6.0**. Every version
+below says what ran on the host, in QEMU and on the sensor.
+
+<!-- 1.4.x entries: newest first -->
+
+#### 1.4.21 — the DiscoKey follows the capver, so the peers hear of a firmware change at once
+
+- **The problem** (1.4.19, 1.4.20): a capver is a promise to the peers —
+  a peer picks the handshake kind from the `Cap` *its* netmap holds for
+  us — and Tailscale's control handed the sensor's new capver to a peer
+  only when that peer reopened its own map stream: over two hours for
+  a workstation, six for the collector. The probe of 1.4.19 held the
+  tunnel on the classical handshake meanwhile. The other direction had
+  no cover at all: an image without the probe (anything before 1.4.19,
+  capver 148) flashed over 1.4.20 would send classical INITs to a peer
+  still told 152, which answers none, until control's next refresh of
+  that peer — minutes to hours.
+- **What makes control tell the peers**, tried on the sensor with
+  scratch images while a v1.106 workstation logged its own IPN bus
+  (2026-12-11, `~/tinylink-backups` `capprop_*`; table in
+  `docs/PROTOCOL.md`): a capver change alone arrived inside a general
+  refresh 275, 989 and 291 s later; a new `Hostinfo.Services` entry
+  never (5 min watched); **a new DiscoKey took the whole node — `Cap`,
+  endpoints, key — to the peer in 2.8, 2.9, 3.1 and about 4 s**, four
+  boots of four, within half a second of the device's first MapRequest. tailscaled gets this for free: it makes a new DiscoKey at
+  every start. tinylink keeps one in NVS, so that a reboot is not a new
+  node to anybody.
+- **The change** (`keys_disco.h`, `keys.c`): the DiscoKey the node uses
+  and advertises is derived at boot from the NVS key and the capver the
+  build advertises,
+  `BLAKE2s-256(key = NVS key, "tinylink disco v1" || capver LE32)`,
+  clamped. The same firmware shows the same DiscoKey at every boot (a
+  reboot costs the peers nothing, as before); a firmware with another
+  capver shows another one; an image older than 1.4.21 shows the NVS
+  key itself, so a rollback to one is announced too. Nothing is written:
+  NVS keeps the key it always had, and the derivation takes the place
+  of nothing — the boot still does one X25519 for the disco key (the
+  NVS key's public half is no longer computed).
+- **What the peer does with a new DiscoKey**, read in upstream v1.106.4
+  (`nodeBackend.discoChanged` → `MarkDevicePeerForHandshake` →
+  wireguard-go's `ScheduleHandshakeOnUserSend`): it keeps the session
+  and sends an INIT of its own with its next packet. An initiator-only
+  node never answers it; the peer's retries cancel its keepalives, the
+  12-s answer window lapses and the doubt's test handshake replaces the
+  session. On the sensor, each of the four boots that showed a new
+  DiscoKey and got a session had one `doubt test`, 25–31 s after the
+  reset, answered in 50–100 ms; none of the seven boots that kept their
+  DiscoKey had one in their first 50 s. The note of 2026-12-11 that the collector "stopped
+  answering on the new session" and telemetry was lost was a reading of
+  that doubt line, not a measurement: by upstream's code the session
+  carries data throughout. Not counted on the collector's side
+  (`docs/BACKLOG.md`).
+- **On the sensor** (2026-12-12, `~/tinylink-backups` `disco_20261212_*`;
+  seconds from the reset, got-ip 1.6 s after it):
+
+  | step | the peer had the new node | first INIT | session up |
+  |------|---------------------------|------------|------------|
+  | 1.4.20 → 1.4.21, capver 152 both (DiscoKey NVS → derived) | 2.9 s | answered | 2.5 s, hybrid |
+  | 1.4.21 again, two boots | no change, as intended | answered | 0.89 and 0.81 s after got-ip, hybrid |
+  | 1.4.21 → a 1.4.17 image, capver 152 → 148 (no probe, retry at 5 s) | 2.9 s | unanswered | 7.9 s, classical (second INIT) |
+  | that image → 1.4.21, capver 148 → 152 | 2.9 s | unanswered | 4.5 s, hybrid (the 2-s retry; no probe) |
+
+  The same step up on 2026-12-10, without a DiscoKey change, had no
+  hybrid session for six hours; the step down, to an image without the
+  probe, would have had no session until control's next refresh.
+  1.4.20 the same night, three boots: session 1.12, 0.84 and 1.03 s
+  after got-ip. The collector restarted several times during the night
+  for reasons of its own (the owner was repairing it); a second and a
+  third reboot of the candidate fell into one of those outages and are
+  not in the table.
+- **Independent review** of the diff (code only): **no blocker.** Every
+  path of `keys_load_or_generate` traced and run over an in-memory NVS
+  with fault injection, under ASan / UBSan: NVS always keeps the
+  generated key, the node always shows the derived one with its public
+  half, a failed load returns all zeroes, the derivation cannot run
+  twice (both callers in `tinylink.c` checked), no consumer caches
+  anything made from the device's own disco key across a boot (warm
+  record, RTC records, shared-key caches). The known answers were
+  recomputed with Python's `blake2s` and a separate X25519. Taken from
+  it: that harness, now `test_keys_load` (it fails on a build without
+  the derivation, 7 checks, and on one that does not zero on failure,
+  5); the key block of a keyed BLAKE2s is now erased, as the reference
+  implementation does (`blake2s_init_key` — until now its keys were
+  mac1's, public). Two defects it found in `keys.c` are older than this
+  change and are in `docs/BACKLOG.md`: a stored key longer than 32 B
+  stops every boot, and a half-regenerated machine / node pair can
+  stay.
+- **Measured**: image 770 832 B (+272), no RAM; `keys_load_or_generate`
+  112 B of stack (+48; the BLAKE2s chain under it, 480 B, is shallower
+  than the X25519 one that was already there, 1 040 B; the main task's
+  high-water mark on the sensor is unchanged, 5 112 B free of 8 192). Host suite 3 104 checks locally, 3 099
+  on CI (+29: `test_keys_disco` 14 — known answers for capver 152, 148,
+  0 and 2³²−1 and two public halves, in place = out of place, one key
+  per capver over 100–255, every one clamped; `test_keys_load` 15); CI
+  floor 3 099.
+- **Not changed**: the probe (it covers a control that delays or
+  withholds the update, and headscale before 0.29.8), the machine and
+  node keys, NVS.
+
+#### 1.4.20 — a relay connection that dies no longer keeps its send queue
+
+- **Found in the 1.4.19 soak** (2026-12-10, sensor, 4 h 22 min, no panic
+  or reset, 127 rekeys): the relay went silent twice, 21 min apart. Each
+  time the supervisor closed the connection and logged in again, and
+  each time 9.4–9.5 KB of heap did not come back with the close: 147.3
+  → 137.7 → 128.4 KB free. The two blocks returned by themselves 66 and
+  77 min after their closes.
+- **Cause, reproduced**: frames the relay never acknowledged are still
+  in lwIP's send queue when the connection is closed, and a plain close
+  keeps the PCB retransmitting them until `TCP_MAXRTX`. On Espressif's
+  QEMU (open_eth, the firmware's lwIP options, every frame dropped at
+  the netif to make the blackhole) a socket closed with a full send
+  buffer, 5 760 B, held 8.0–8.2 KB for as long as the link stayed dead;
+  left alone it was let go between 1 140 and 1 170 s — the 12
+  retransmissions at lwIP's 1.5-s RTO floor (767 × RTO). The sensor's
+  66 and 77 min are the same count from the RTO a degrading link had
+  left behind.
+- **Fix** (`derp_client.c` `set_abort_on_close`, `CONFIG_LWIP_SO_LINGER`):
+  the relay socket gets `SO_LINGER {1, 0}` right after the TLS
+  handshake. Closed with data still unsent or unacknowledged, lwIP
+  aborts the PCB — the queue is freed before the call returns, the
+  relay gets an RST. Closed with everything acknowledged it still ends
+  with a FIN: esp-tls sends no close_notify, so a healthy close has
+  nothing in flight unless a frame was written within the last round
+  trip (a deliberate relay switch can lose that one frame, as any
+  packet).
+- **A/B on the sensor**, two scratch images that drop everything to and
+  from the relay's address for 260 s (the relay was declared dead 119
+  and 120 s in; `~/tinylink-backups` `bhtestA_*`, `bhtestB_*`):
+
+  | free heap                           | old close | `SO_LINGER {1, 0}` |
+  |-------------------------------------|-----------|--------------------|
+  | before the close                    | 129.8 KB  | 131.4 KB           |
+  | after it (TLS context gone)         | 135.8 KB  | 150.1 KB           |
+  | rest of the outage, between retries | 136.0–136.2 KB | 150.1–150.5 KB |
+  | 5 s after the link came back        | 150.3 KB  | 150.3 KB           |
+
+  14.2 KB held by the dead connection before, nothing after. The tunnel
+  was back 14 and 24 s after the link (relay login backoff, then the
+  handshake).
+- **Independent review** of the change against lwIP's source (ESP-IDF
+  v5.5.6: `api_msg.c`, `sockets.c`, `tcp.c`), esp-tls and the mbedTLS
+  port: **no high or medium finding.** The abort is taken only with
+  data left, after the netconn has detached its callbacks; close never
+  blocks or fails with linger 0; a writer blocked on another task is
+  completed with an error before the abort (run on QEMU: `send` returns
+  ENOTCONN within 1 ms, with and without the option); every relay
+  close already was a shutdown followed by a close (`mbedtls_net_free`).
+  What still lingers, by design: a connection that dies with nothing
+  queued keeps its PCB and FIN, a TLS handshake that dies its last
+  flight — a segment each.
+- **Not changed**: the control connection. It mostly receives; a dead
+  one leaves a FIN or one request behind (`docs/BACKLOG.md`).
+- **Measured**: image 770 560 B (+400), no RAM. Host suite 3 075 checks
+  locally, 3 070 on CI (+9: every relay connect asks for the option
+  once, `{1, 0}`, before the first byte of the login is read, and a
+  reconnect asks again); CI floor 3 070. A build tree whose `sdkconfig`
+  predates this release keeps the old close and says so with a warning
+  at every relay connect: delete the `sdkconfig` or set
+  `CONFIG_LWIP_SO_LINGER=y`.
+- **Also seen in that soak**: a v1.106 workstation on the tailnet read
+  `Cap: 152` for the sensor at the first poll after its own tailscaled
+  reopened the map stream (12 min of control timeouts, a new stream at
+  22:12:24, more than two hours after the sensor began advertising
+  152). The
+  collector, whose stream had stayed up, still answered only the
+  classical handshake 4 h in. While the two netmaps disagree, the probe
+  costs a recovery 6–20 s once the relay is back (the classical INIT is
+  the third of a burst).
+- **First `[hybrid-pq]` session on the sensor**, 46 min into this
+  version's soak (2026-12-11 02:06, six hours after the sensor began
+  advertising 152): the collector went silent for its nightly restart,
+  the device kept alternating the two kinds every 5 s (11 INITs, 55 s),
+  and the first hybrid INIT after the collector was back was answered
+  in 0.44 s through the relay. From there the kind is confirmed: the
+  next four rekeys were hybrid on the first INIT, answered in 50–70 ms
+  on the direct path (the 1 348-B INIT and 1 196-B response as single
+  UDP datagrams), with no probe line. So control hands a peer the new
+  capver when that peer reopens its own map stream — the workstation's
+  reconnect and the collector's restart — and not before.
+
+#### 1.4.19 — capver 152: the device asks for the hybrid handshake, and probes when the netmaps disagree
+
+- **`TINYLINK_CAPVER` 148 → 152** (= Tailscale v1.106). Steps 149–151
+  shown inert (149 a sentinel for the cache-network-maps attribute, in
+  our own skipped CapMap; 150 app connectors; 151 authenticated log
+  upload), 152 is the hybrid handshake of 1.4.5–1.4.18. headscale's
+  floor is now 123 (v1.86), its table maps v1.106 → 152.
+- **Hardware A/B on the sensor, against Tailscale's control and a
+  v1.106 collector** (owner rule for every capver bump):
+  - A, 1.4.17 at 148, three boots: classical, got-ip → session
+    +0.90 / +0.84 / +1.12 s, one INIT each.
+  - B, 152 with upstream's rule alone: **no session** — 63 hybrid INITs
+    in 200 s, none answered. Control accepted 152 everywhere (`/key`
+    not needed, Noise prologue, register, lite update and map stream
+    all HTTP 200) and kept telling the peers `Cap: 148` for the device,
+    so the collector expected the classical handshake and dropped the
+    rest, as wireguard-go does (`msg.HasKEM != handshake.hybridHandshake`).
+    Rolled back after 7 minutes without a tunnel.
+  - An experiment image (152 advertised, classical kept) held the
+    tunnel while a tailnet workstation polled what peers are told: still
+    148 after 22 minutes, 35 by the time of this commit — while the
+    workstation's own session with the same collector is `hybrid-pq`.
+- **The fix is the initiator's, not a workaround for one server**
+  (`wg_path.h` `wg_init_kind_hybrid`): each side applies the rule to its
+  own netmap and an initiator-only node cannot see the peer's. Until a
+  handshake of the kind its netmap names has completed, a cold burst
+  sends that kind twice (0 and 2 s) and the other kind from the third
+  INIT on, every second attempt; a rekey asks for the netmap's kind
+  first and the other 5 s later, on the old keys. Once confirmed, the
+  rule alone decides, as upstream. The responder remains the judge: a
+  session is always of a kind *its* control data names for us, and an
+  attacker who drops our hybrid INITs gets a classical INIT the peer
+  drops (`docs/PROTOCOL.md`, `docs/SECURITY-MODEL.md`). The same probe
+  makes headscale < 0.29.8 (every peer's `Cap` wrong) work.
+  - On the sensor with it, peer still told 148: session up 8.0 s after
+    got-ip through the classical probe (`the peer answered the classical
+    handshake, the netmap names the hybrid one`), every rekey completes
+    5 s late and asks for hybrid first. The pair turns hybrid at the
+    first rekey after the collector is told; that moment had not come
+    when this was committed and is what the soak is watching.
+- **Found on the way:** the first wait of `wg_rx` was the 5-s cap, so
+  the 2-s quick retry of a cold handshake fired at 5 s on boots where no
+  datagram arrived in between (5 010 ms in both warm boots that needed
+  it). It now plans its first wait like every other.
+- **Independent review of the probe** before it was flashed: no
+  correctness or security bug; its findings are in this commit — the
+  quick retry kept for the netmap's kind, a rekey that gives up no
+  longer makes the cold burst probe (bad-path recovery keeps all 12
+  attempts on the kind known to work), a kind change no longer replaces
+  an INIT that already speaks the new kind, the claim's scope stated
+  exactly (whoever delays control's updates to the peer stretches the
+  classical window; control itself can).
+- **Measured:** image 770 160 B (+544 over 1.4.18), `.dram0.bss`
+  51 744 B and IRAM unchanged, heap 147 KB free in steady state
+  (147 448 at 1.4.17), largest block 110 592 B, static worst-case stack
+  of every task unchanged. Host suite +19 cases (the schedule, over a
+  whole budget, both kinds within three cold or two rekey attempts, the
+  counters after a kind change); CI floor 3 061.
+
+#### 1.4.18 — ML-KEM-768 / Keccak: independent review, its findings, three new guards
+
+- **Review** of `crypto/mlkem768.c` and `crypto/keccak.c` by a second
+  pair of eyes that did not write them, before the device speaks the
+  hybrid handshake: **no high or medium finding.** Checked on its own
+  terms, not by rerunning the suite: every range comment by interval
+  analysis over the loop structure (largest stored coefficient 6q + 2,
+  largest transient 8q, every `int16_t` conversion instrumented — no
+  overflow); CBD over all 2^32 words, Compress / Decompress / reductions
+  exhaustively; 1 440 decapsulations with out-of-range and aliased keys
+  against a plain FIPS 203 reference written with `%`; the permutation
+  and 680 key generations / decapsulations of the *firmware's own
+  objects* on QEMU against the host and the reference; the object code
+  for constant time (no division, no secret-indexed table, every branch
+  on a counter, a length or the public matrix seed; the FO comparison
+  and select branch-free).
+- **Findings, all low, fixed here.** `keccak.h` claimed every function
+  scrubs its frame: the named temporaries are, the compiler's spills are
+  not (project policy, `SECURITY-MODEL.md`) — measured after a
+  decapsulation, five words of column parities of the last permutation
+  and a few noise coefficients remain below the stack pointer, no chunk
+  of any key, seed, message or shared secret; the headers now say
+  exactly that. A table check in `test_mlkem768` could never fail (it
+  now checks `z' = round(z·2^32 / q)` exactly, and fails on an
+  off-by-one constant). `ROL64` at a count of 32 would be silently wrong
+  on the target and right on the host: unreachable (no rho offset is
+  32), now a `_Static_assert`. `mlkem768.h` states the no-overlap rule
+  for the workspace and what breaking it does.
+- **Three guards that outlive this review:**
+  - `test_mlkem_sampler`: the fused matrix sampler on 43 004 chosen XOF
+    streams — the 256th acceptance at every candidate index, every carry
+    at every block boundary, 3 to 57 blocks — against SampleNTT +
+    BaseCaseMultiply. SHAKE128 itself needs a fifth block once in 2^105.
+  - `test_keccak`: `keccak_f1600` against a 64-bit permutation written
+    from FIPS 202 §3.2 with computed rho offsets and round constants —
+    on the host and, in CI's QEMU job, on the LX6 code with its
+    SAR-based rotates.
+  - `tools/crypto_objcheck.py`, in the CI firmware build: the two
+    objects contain no division instruction, reference nothing but
+    Keccak, `memcpy`, `memset` and `tl_secure_zero` (no libgcc helper),
+    and keep the reviewed stack frames. KyberSlash is a compiler choice,
+    not a source line; a toolchain bump that makes it fails the build.
+- **Looked at and not taken:** `-fno-schedule-insns` for the whole of
+  `keccak.c` instead of the function attribute GCC calls "not for
+  production": the permutation comes out byte for byte the same, but
+  `keccak_absorb`'s registers move, unmeasured. The attribute stays and
+  its effect is pinned by the guard (368-B frame with it, 384 B and 41
+  more stack accesses without).
+- The firmware's crypto object code is identical to 1.4.17's
+  (disassembly compared); image 769 616 B. Host suite +5 cases, CI
+  floor 3 042.
+- Not checked by anyone: whether the multiplier's latency depends on its
+  operands on LX6 silicon (the on-chip spread over eight ciphertexts was
+  0 cycles, 1.4.15), electromagnetic side channels, and what an
+  interrupt frame leaves on the task stack.
+
+#### 1.4.17 — WireGuard: the hybrid handshake wired into the data plane
+
+- **Selection per peer, upstream's rule** (`peerUsesHybridHandshakes`):
+  `wg_dataplane.c` asks `tl_peer_wants_hybrid(peer, TINYLINK_CAPVER)` at
+  start and on every netmap update, and `wg_netif.c` builds the INIT of
+  that kind and accepts only the response of that kind (92 or 1 196 B;
+  `wg_demux.c` classifies both sizes of each type). At
+  `TINYLINK_CAPVER = 148` the answer is "classical" for every peer, so
+  this version still sends what 1.4.0 sends; the capver step is the next
+  commit, with its hardware A/B.
+- **A change of kind** (`wg_netif_set_peer_hybrid`) applies from the
+  next INIT, as upstream's `SetHybridHandshake`; a live session keeps its
+  keys until its rekey. One shortcut: an INIT in flight — the warm
+  start's, sent from the NVS record before the netmap arrived — is of the
+  kind the peer now drops and is replaced at once instead of 5 s later,
+  paced like every other re-send (500 ms) so a control plane that flips
+  the kind per frame cannot buy handshakes. When the same update also
+  carries a new NodeKey, only the INIT towards the new key is built.
+- **Retry flag as wireguard-go sets it** (`wg_init_is_retry`, pure,
+  tested): on an INIT sent because an attempt of the same handshake was
+  already counted — not on the first of a handshake, of a new burst after
+  its give-up, or towards a new peer key. A flagged hybrid INIT travels
+  over DERP as well as direct, like tailscaled's (`ee54083f3`); that is
+  also the recovery when a direct path fragments the 1 196-byte response
+  (the device does not reassemble IP fragments).
+- The log says which kind came up: `session up … [hybrid-pq]`,
+  `session rekeyed … [hybrid-pq]`, and `peer handshake kind: …` on a
+  change.
+- **Measured** (ESP-IDF v5.5.6, sensor configuration): image 769 616 B
+  (+1 120 over 1.4.16); `.dram0.bss` 51 744 B (+1 224: the INIT in
+  flight is kept for re-sends and is now 1 348 B; +7 160 over 1.4.15 for
+  the whole hybrid handshake — ML-KEM decapsulation key, ciphertext,
+  workspace, INIT); IRAM unchanged; **no heap, and the static worst-case
+  stack of every task is what it was** (`tools/stack_worst.py`:
+  tinylink_lp 5 232, tinylink_derp 5 248, wg_rx 5 728, wg_tx 3 440 B).
+- Independent review of the integration (locks, buffers, transcript,
+  scrubbing of secrets): no high or medium finding; its low ones are in
+  this commit (retry-flag rule, paced kind change, `hs_lock` contract,
+  a wrong sentence in `PROTOCOL.md`).
+- Host suite: +17 cases (`test_wg_demux` both hybrid sizes and their
+  neighbours, `test_wg_path` retry rule); CI floor 3 037.
+
+#### 1.4.16 — WireGuard: the hybrid post-quantum handshake, initiator side
+
+- `wg_handshake.c` builds and answers both kinds through one builder
+  each: `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s` as before (the classical
+  path is byte for byte what 1.4.0 sends — its suite is untouched and
+  passes) and `Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s`, the
+  handshake of Tailscale v1.106 (wireguard-go `9d8961514`). The hybrid
+  INIT is 1 348 B: an ML-KEM-768 pair is generated per INIT and its
+  encapsulation key sealed with the `es` key at nonce 0, the static
+  follows at nonce 1. The hybrid response is 1 196 B: `ee` is mixed with
+  KDF2, its key opens the sealed ciphertext, and the decapsulated secret
+  is mixed next. Wire format and transcript: `docs/PROTOCOL.md`.
+- **Order of work for junk aimed at our receiver index**: the keyed
+  mac1, then one X25519 and the AEAD over the ciphertext; only a
+  response from the holder of the peer's static key reaches the
+  decapsulation. A refused response of either kind leaves the Noise
+  state, the keys and the ML-KEM pair as they were (tested per field).
+- **Retry flag** (wireguard-go `370747cf8`): bit 31 of the type word,
+  set on a hybrid INIT that replaces an unanswered one and accepted on a
+  hybrid response; under mac1, outside the handshake hash. A classical
+  message never carries it and a classical response with it is still
+  refused.
+- **Deterministic memory**: the decapsulation key (2 400 B), the opened
+  ciphertext (1 088 B) and the primitive's workspace (2 384 B) are
+  static, inside `struct wg_handshake_state` (364 → 6 240 B): no heap,
+  and neither `wg_rx` nor the long-poll task pays for ML-KEM on its
+  stack. The encapsulation key is generated straight into the message
+  and sealed in place. The decapsulation key is scrubbed with the rest
+  of the live Noise material.
+- **Validated against the real responder**: `test_wg_hybrid` replays
+  transcripts in which the unmodified responder of
+  tailscale/wireguard-go `5d2f71d36889` (the revision v1.106.4 pins)
+  accepted INITs built by this code and answered them — three hybrid
+  (no PSK, PSK, retry flag) and one classical; its responses must yield
+  its transport keys. The generator is in the tree
+  (`tools/test/ref/wg_hybrid_oracle/`). The same transcripts recorded
+  with OpenSSL 4.1's ML-KEM in place of ours carry byte-identical INITs
+  up to the timestamp. Plus a responder written in the test from
+  `noise-protocol.go`, and the rejects: the other kind, every tampered
+  field, each reserved bit, a wrong PSK, 1 088 sealed random bytes
+  (implicit rejection), a response to a replaced INIT, 25 rekeys.
+- Nothing sends a hybrid INIT yet (1.4.17 wires it; the capver is still
+  148). Host: CI floor 2 862 → **3 020** (`test_wg_hybrid`, 158 cases),
+  ASan + UBSan clean.
+
+#### 1.4.15 — bench: ML-KEM-768 on the chip (opt-in)
+
+- `CONFIG_TINYLINK_BENCH_MLKEM` (default n; log tag `bench-mlkem:`):
+  early in the bring-up it runs the key generation and decapsulation
+  known-answer tests on the chip, times both (and encapsulation) with
+  interrupts masked, reports the stack each call used, and the spread
+  of the decapsulation time over valid and invalid ciphertexts. The
+  default image does not contain it.
+- In QEMU: both KATs pass; keygen 187 255 and decaps 215 177 `CCOUNT`
+  ticks (relative), decapsulation spread 1 tick over 8 ciphertexts.
+- **Measured on the chip** (the sensor, ESP32-D0WD-V3 rev 3.1 at
+  240 MHz, 1.4.15 `0824f51` + the bench option, 2026-12-10; interrupts
+  masked per call, 6 runs each):
+
+  | | CPU cycles | time | stack |
+  |---|---:|---:|---:|
+  | key generation | 954 166 – 954 189 | **3.98 ms** | 640 B |
+  | decapsulation, valid ciphertext | 1 081 213 – 1 081 789 | **4.51 ms** | 720 B |
+  | decapsulation, invalid ciphertext | 1 081 219 – 1 081 807 | 4.51 ms | 720 B |
+  | encapsulation (bench only) | 996 716 – 997 282 | 4.15 ms | 688 B |
+
+  Constant time on the chip: over eight ciphertexts under one key
+  (valid, tampered, random) the per-input minimum is the same
+  1 081 219 cycles, spread 0; the same input repeats within 585 cycles.
+  Both known-answer tests pass on the chip (ACVP keyGen, 100 rounds of
+  Go's accumulated test). One hybrid handshake therefore costs about
+  **8.5 ms** of ML-KEM on top of the four X25519 at 12.6 ms each
+  (1.22 cycles per QEMU-counted instruction). The stack figures are
+  with encapsulation compiled in; the firmware's own (no
+  encapsulation) are 672 / 704 B static. The sensor then came up as
+  usual (session up, classical).
+- Verified at this commit in a clean worktree: host suite and ASan +
+  UBSan 0 FAIL / 0 reports, `tools/qemu_crypto` 11 suites / 0 failed,
+  firmware 0 warnings, image 759 424 B (unchanged: nothing calls the
+  primitive yet).
+
+#### 1.4.14 — ML-KEM: compression on unreduced inputs
+
+- `Compress_d` is periodic in x with period q, so it needs no reduced
+  input as long as the multiply-high is exact: the exact ranges were
+  found by exhaustive search and are checked in `test_mlkem768`; the
+  callers' ranges are inside. The message bits and v are packed byte by
+  byte.
+- **Measured (QEMU, relative):** decaps 906 663 → **895 483**; flash
+  8 401 → **8 257 B**.
+- **Where the primitive stands** (QEMU, relative, against the 1.4.6
+  baseline): keygen 2 816 383 → **780 025** instructions (3.61×),
+  decaps 3 136 317 → **895 483** (3.50×), identical for valid, tampered
+  and random ciphertexts (the same 18 073 translation blocks). Keccak
+  is 75 % of keygen and 66 % of decaps, about 43 permutations per call.
+  Stack per call, Keccak included — static worst chain keygen **672 B**,
+  decaps **704 B**; deepest byte written on a repainted stack 608 /
+  640 B. Workspace 2 384 B. Flash reachable from keygen + decaps
+  8 257 B (7 291 text, 966 rodata).
+- Measured and not taken: `-Os` for these files (−705 B, keygen +10.3 %,
+  decaps +12.4 %); forced unrolling of the serialization loops (decaps
+  893 017 for +596 B).
+- **Not measured yet: the chip.** Timings in µs, the flash cache and
+  IRAM effects need the sensor; the bench of 1.4.15 is for that.
+
+#### 1.4.13 — Keccak: absorb word by word
+
+- `keccak_absorb` XORs whole 32-bit words into the state from the first
+  word boundary on (bytes before and after it as before).
+- **Measured (QEMU, relative):** keygen 786 700 → 780 025; decaps
+  913 271 → 906 663; flash 8 208 → 8 401 B. `test_keccak` gains the
+  absorb at every alignment and split; CI floor **2 862**.
+
+#### 1.4.12 — ML-KEM: NTT and inverse NTT two layers per pass
+
+- Two layers are merged into one pass over quads (j, j+L, j+2L, j+3L)
+  with three ζ pairs in registers: each coefficient is loaded and
+  stored once per two layers, and one pointer reaches all four with
+  constant `l16si` / `s16i` offsets.
+- **Measured (QEMU, relative):** keygen 813 346 → 786 700; decaps
+  986 079 → **913 271**; stack unchanged; flash 7 106 → 8 208 B. One
+  function with a run-time pass length cost +427 B instead of +1 102 B
+  but measured 965 013 for decaps — not taken.
+
+#### 1.4.11 — ML-KEM: the matrix sampler four coefficients at a time
+
+- The fused SampleNTT × base-multiplication loop spent ~93 instructions
+  per coefficient pair outside Keccak. Each 12-byte group of the
+  SHAKE128 rate is now three aligned state words (168 = 14 · 12, never
+  across a block), its 8 candidates are constant extracts, accepted
+  ones are appended without a branch and leave four at a time — two
+  base-case pairs sharing ζ with γ = +ζ, −ζ, so no sign or table index
+  is computed per pair. Same candidates in the same order as
+  Algorithm 7.
+- **Measured (QEMU, relative):** one matrix entry 52 913 → 50 246;
+  keygen 837 325 → 813 346; decaps 1 010 054 → 986 079; stack 436 /
+  456 → 484 / 504 B (the candidate window, public data); flash 6 962 →
+  7 106 B. A pair version with a run-time sign measured 51 196.
+
+#### 1.4.10 — ML-KEM: CBD₂ from the sponge's words
+
+- `SamplePolyCBD_2` took 14 instructions per coefficient (bytes
+  re-assembled into words, two variable shifts through `SAR` each). The
+  PRF output is now read as the Keccak state's aligned words, the eight
+  x − y of a word are formed at once with a +4 bias per nibble (no
+  borrow crosses a nibble) and each coefficient is one constant `extui`
+  minus 4. Constant time as before.
+- **Measured (QEMU, relative):** CBD₂ 4 304 → 1 233 instructions;
+  keygen 855 763 → 837 325; decaps 1 028 375 → 1 010 054; stack
+  unchanged; flash 6 738 → 6 962 B.
+
+#### 1.4.9 — ML-KEM arithmetic on `MULSH`, plain residues
+
+- The baseline's Montgomery multiplication compiled to the MAC16 unit
+  with two `l32r` per butterfly, and the inverse NTT reduced every sum.
+  Now every value is a plain residue and there are two primitives on
+  `MULL` / `MULSH` (`docs/esp32/REFERENCE.md` §3.1): `mulmod(b, z, z′)`
+  = b·z − q·⌊b·z′/2³²⌋ with z′ = round(z·2³²/q) — 4 instructions, in
+  [0, q] for every |b| < 2¹⁵; and `red32(x)` — 4 instructions, in
+  [0, q] for every |x| ≤ 2²⁷. Both ranges are checked exhaustively in
+  `test_mlkem768` (the exhaustive check is what showed that ⌈2³²/q⌉
+  without the extra shift is only good to |x| ≈ 2²¹). The inverse NTT
+  reduces in two of its layers only and has the 1/128 folded into the
+  last; base multiplications sum both products in 32 bits and reduce
+  once. No division anywhere (objdump).
+- **Measured (QEMU, relative):** NTT 17 738 → 15 650; inverse 31 929 →
+  21 079; keygen 917 242 → 855 763; decaps 1 193 013 → **1 028 375**;
+  stack 468 / 488 → 436 / 456 B; flash 6 796 → 6 738 B. CI floor
+  **2 861**.
+
+#### 1.4.8 — Keccak: lane complementing
+
+- Xtensa has no and-not, so χ's `x ^ (~y & z)` cost a NOT on each of
+  the 50 words of a round. Holding lanes {1, 2, 8, 12, 17, 20}
+  complemented during the permutation turns four of the five outputs of
+  each plane into `x ^ (y & z)` or `x ^ (y | z)`; one NOT per plane
+  half remains (the five outputs of a row form an odd cycle). The masks
+  were re-derived for the plane-at-a-time layout and checked against
+  the plain round on random states. The state the sponge sees is
+  unchanged.
+- **Measured (QEMU, relative):** Keccak-f[1600] 14 121 → **13 667**;
+  keygen 936 808 → 917 242; decaps 1 213 033 → 1 193 013; stack +16 B;
+  flash 6 783 → 6 796 B.
+
+#### 1.4.7 — Keccak-f[1600] on 32-bit halves with `SRC` rotates
+
+- Keccak was ~83 % of ML-KEM-768 on the baseline. The permutation now
+  works on the 32-bit halves of each lane in the FIPS 202 byte order (no
+  conversion at absorb / squeeze), one round per iteration between two
+  buffers. A 64-bit rotate is one asm statement, `ssai; src; src` — the
+  Xtensa funnel shift (GCC's own: `ssai, src, ssai, src, mov`); χ is
+  written per output plane as soon as its inputs exist. A barrier at
+  the loop head and `no-schedule-insns` keep GCC inside the 14 windowed
+  registers. C fallback on the host.
+- **Measured (QEMU, relative):** Keccak-f[1600] 57 833 → **14 121**
+  instructions (−75.6 %); keygen 2 816 383 → 936 808; decaps
+  3 136 317 → 1 213 033; stack 404 / 424 → 452 / 472 B; flash 5 699 →
+  6 783 B.
+- Measured and not taken: column parities as a 10-trip `loop` (14 842 /
+  −228 B), two rounds per iteration (14 817 / +1.2 KiB). Bit
+  interleaving not used (Est.: 4 instructions per lane rotate instead
+  of 3 on this core, plus a conversion on every absorbed and squeezed
+  lane).
+
+#### 1.4.6 — crypto: ML-KEM-768 key generation and decapsulation (FIPS 203)
+
+- `crypto/mlkem768.{c,h}`: `ML-KEM.KeyGen_internal` and
+  `Decaps_internal`, what an initiator of the hybrid handshake needs
+  (mbedTLS 3.6 has no ML-KEM). Original code from FIPS 203; tables
+  generated from ζ = 17 / BitRev7. Encapsulation is compiled only with
+  `MLKEM768_WITH_ENCAPS` (tests, QEMU, the bench), not into the image.
+- **Deterministic memory**: no heap, no VLA, no recursion. Everything
+  larger than a few words is in the caller's `mlkem768_ws_t`
+  (**2 384 B**): the matrix Â is never stored — each entry is sampled
+  out of the SHAKE128 rate and multiplied into the row as it comes;
+  decryption keeps one û at a time and reads ŝ from the key's encoding;
+  the re-encryption compares c′ with c byte by byte as it is produced
+  (c′ never exists). The workspace is zeroed at the end of every call.
+- **Constant time**: compression is a multiply-high by ⌈2³²/q⌉, never a
+  division by q (the KyberSlash class); the FO comparison is an OR of
+  XORs and the key selection a mask. The only data-dependent loop is
+  the rejection sampling of Â from the public ρ (3 SHAKE128 blocks per
+  entry with p = 0.9917, 4 with 0.0083, 5 with 2⁻¹⁰⁵).
+- Baseline, **Measured in Espressif QEMU** (`-icount shift=0`, single
+  core, interrupts masked, the firmware's `-Os` + `-O2` island flags;
+  instruction counts are relative, not chip time): Keccak-f[1600]
+  57 833; keygen 2.82 M; decaps 3.14 M, identical for valid, tampered
+  and random ciphertexts. Stack watermark keygen 404 B, decaps 424 B.
+  Flash reachable from keygen + decaps 5 699 B. The optimization steps
+  1.4.7–1.4.14 start from these.
+- Host: `test_mlkem768` (internals against independent definitions,
+  NIST ACVP keyGen × 25, encapsulation × 4, decapsulation 3 valid + 3
+  modified, the ek / dk key checks, Go's 10 000-round `TestAccumulated`
+  digest, rejection / out-of-range / alignment edges) and the optional
+  `test_mlkem768_openssl` (OpenSSL ≥ 3.5: the same keys from 300 seeds,
+  encapsulation both ways, tampered ciphertexts; skipped with a notice
+  otherwise). CI floor 2 840 → **2 860**, ASan + UBSan clean.
+  `tools/qemu_crypto` runs both suites as compiled LX6 code. The image
+  is unchanged (nothing calls it yet).
+
+#### 1.4.5 — crypto: Keccak-f[1600], SHA3-256/512, SHAKE128/256 in-tree
+
+- ML-KEM-768 (FIPS 203) runs on SHA3-256, SHA3-512, SHAKE128 and
+  SHAKE256. SHA-3 is compiled out of the IDF's mbedTLS and stays out,
+  and the ESP32's SHA accelerator has none, so the sponge is written
+  from FIPS 202 in `crypto/keccak.{c,h}`: constants derived with the
+  specification's own `rc(t)` LFSR and rho walk, one-shot functions and
+  an incremental absorb / finalize / squeeze API whose 200-byte state is
+  the FIPS 202 state string (the ML-KEM sampler reads the rate in
+  place). This is the lean baseline — 64-bit lanes, a loop per step;
+  the LX6 permutation is 1.4.7.
+- Host: `test_keccak` (NIST CAVP ShortMsg around each rate, LongMsg,
+  SHAKE VariableOut, the first Monte Carlo checkpoints, `hashlib`
+  vectors at rate ± 1, everything again through the incremental API at
+  byte and random splits); CI floor 2 826 → **2 840**, ASan + UBSan
+  clean. Nothing calls it yet: the firmware image is unchanged.
+
+#### 1.4.4 — MapResponse parser: `jsmn_skip` inline again
+
+- With the `CapMap` scan calling it too, `-O2` outlined the one-line
+  `jsmn_skip` wrapper (`jsmn_skip.constprop`, a 32-B frame on every
+  value skip, the deepest parse path included). `always_inline` restores
+  the direct `jsmn_skip_d` calls.
+- **Measured** against 1.4.0 with the three netmap steps in: every
+  task's static worst-case stack is byte-identical (`tools/stack_worst.py`:
+  long-poll 5 232 B, DERP 5 248 B, `wg_rx` 5 728 B); `.dram0.bss`,
+  `.dram0.data` and IRAM unchanged; `.flash.text` +772 B,
+  `.flash.rodata` +240 B; 0 warnings; the IRAM access check passes.
+- **Hardware (`06d8fd5` on the sensor, 2026-12-10; still capver 148,
+  classical handshake):** image 758 336 (1.4.0) → **759 424 B**. Three
+  boots. First boot after the flash: the warm INIT from the 1.4.0
+  record, session up 0.92 s after got-ip (via DERP), then `netmap
+  differs: peer handshake kind — updated` — the collector reports
+  capver ≥ 152 — and one `warm start: record stored` at 64 s, the single
+  NVS write the upgrade predicts. Boots 2 and 3: `netmap confirms the
+  warm start`, no record write, session up 0.86 / 1.06 s after got-ip;
+  telemetry from `seq=0` 80 ms after the session; no malformed-`Cap` /
+  `CapMap` line, 0 E lines; heap free 154 556 / 154 368 B at 60 s
+  (1.4.0 the same day: 154 540 B), largest block 110 592 B. The
+  collector's direct path was dead in this window for 1.4.0 too (DERP
+  only). Rollback image read back before the flash
+  (`sensor-cali_ota0_pre141_*`).
+
+#### 1.4.3 — warm start: the record keeps the peer's handshake kind
+
+- The warm start (1.3.9) sends the session's first INIT from the NVS
+  record, before the netmap. A v1.106 peer drops an INIT of the wrong
+  kind, so the record says which one the peer takes: flags bit 1 =
+  `tl_peer_hybrid_capable` (the peer's half of the rule; the data plane
+  adds ours, the advertised capver). The peer's `Cap` itself is not
+  kept — a peer moving from 152 to 160 rewrites nothing.
+- The version byte stays 1: every record written by 1.4.0, and every
+  classical one after it, is the same bytes in both layouts. **NVS
+  writes on an upgrade from 1.4.0: none if the session's peer is
+  classical, one (the kind bit) if it reports capver ≥ 152 without the
+  disable key.** A 1.4.0 image flashed back over a hybrid record refuses
+  the unknown flag (strict decode), boots cold once and writes once — a
+  rollback never sends a classical INIT from a hybrid record.
+- A kind change is written at the next 60-s housekeeping, not held back
+  an hour like an endpoint change, and is not a restart: the warm
+  session confirms in place and the netmap's table goes to
+  `wg_dataplane_update_peers`, as upstream applies a kind change to the
+  next handshake.
+- Host: 2 809 → **2 826 OK** (`test_warm`: a frozen 1.4.0 blob reads
+  classical and re-encodes byte for byte; the write count across the
+  upgrade; the in-place confirm; two boots in a row), ASan + UBSan
+  clean. Hardware: see 1.4.4.
+
+#### 1.4.2 — netmap: `PeersChangedPatch` moves a peer's handshake kind
+
+- A peer upgrades tailscaled to v1.106, or control flips the
+  disable-hybrid switch, while tinylink runs: tailscale.com reports both
+  as `PeersChangedPatch` entries, which the parser dropped as carrying
+  nothing for the data plane. `tl_peer_patch_t` gains `cap`,
+  `has_cap_map` and `no_hybrid` (padding, no growth) with upstream's
+  semantics (`control/controlclient/map.go`): `Cap` 0 or `null` is
+  unchanged; a `CapMap` object, `{}` included, replaces the map whole;
+  `null` or absent is Go's nil map, unchanged. Malformed: unchanged,
+  logged.
+- Such entries are kept like Key / Endpoints ones, fold per NodeID
+  (later wins) and count toward the 4-per-frame cap (over it the stream
+  is recycled for a full netmap, as before). `merge_peers` applies them
+  with `tl_peer_patch_cap()`.
+- `"Cap": null` in a full node is no longer reported as malformed (Go
+  ignores `null` for an int).
+- Host: 2 790 → **2 809 OK**, ASan + UBSan clean. Hardware: see 1.4.4.
+
+#### 1.4.1 — netmap: each peer's capver and its disable-hybrid capability
+
+- `tl_peer_t` gains `cap` (the peer's `Cap`, its CapabilityVersion,
+  saturating at 65 535) and `no_hybrid` (its `CapMap` holds
+  `https://tailscale.com/cap/disable-hybrid-handshakes`), both in
+  existing padding: the struct does not grow. `tl_peer_wants_hybrid()`
+  is upstream's rule (`peerUsesHybridHandshakes`,
+  `ipn/ipnlocal/node_backend.go`, v1.106.4) with one more input, the
+  capver *we* advertise — the peer applies the rule to us with it, so a
+  build that advertises less than 152 stays classical.
+- Only the peer's `CapMap` is read, as upstream does. The self node's
+  stays skipped unread (it carries the capver-151 log-upload token). A
+  check of our own map would be wrong: the peer decides from our node as
+  it sees it, and headscale delivers a `nodeAttr` to the self `CapMap`
+  only (`hscontrol/policy/v2/tailnet_state_caps.go`).
+- The `CapMap` is never copied: `tl_nodecap.h` compares the top-level
+  keys of the map inside the one Node element the streaming parser
+  already holds and skips every value with the depth-bounded
+  `jsmn_skip`. Semantics are `encoding/json`'s member by member (a
+  repeated `CapMap` merges, `null` resets, the last valid `Cap` wins).
+  A malformed `Cap` / `CapMap` is left out and logged at WARN: no
+  disable flag, so hybrid when the `Cap` allows — the flag is a
+  temporary panic switch, and a parse error must not downgrade the
+  handshake silently.
+- Nothing uses the two fields yet; the firmware still advertises 148.
+- Host: 2 733 → **2 790 OK** (`test_mapresp` with v1.106 / v1.104 peers
+  and a disabled one in the real-shaped fixtures; the whole-body oracle
+  calls the same helpers at marked places), ASan + UBSan clean.
+  Hardware: not flashed on its own — see 1.4.4.
+
 ## [1.4.0] - 2026-10-30
 
 Tagged `v1.4.0`, the last release of this work line; what is left is in
