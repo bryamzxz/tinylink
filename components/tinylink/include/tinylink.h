@@ -15,7 +15,7 @@ extern "C" {
 
 #define TINYLINK_VERSION_MAJOR 1
 #define TINYLINK_VERSION_MINOR 4
-#define TINYLINK_VERSION_PATCH 20
+#define TINYLINK_VERSION_PATCH 21
 
 /* String forms derived from the integer components above so a future
  * bump only touches the three #defines. Adjacent-string-literal
@@ -89,7 +89,11 @@ extern "C" {
  *        on unanswered attempts until the netmap's is confirmed
  *        (wg_path.h wg_init_kind_hybrid, docs/PROTOCOL.md). The same
  *        probe covers headscale before 0.29.8, which sends the viewer's
- *        capver as every peer's Cap.
+ *        capver as every peer's Cap. Since 1.4.21 a change of this
+ *        value changes the node's DiscoKey (keys_disco.h), and control
+ *        sends the peers a node with a new DiscoKey at once (measured:
+ *        about 3 s after the boot); the probe stays for whatever that
+ *        does not cover.
  * Peers otherwise gate on a remote's capver >= 121 (relay) and >= 26
  * (DNS proxy). Bumping the value changes the Noise prologue hash, so
  * every bump requires a hardware A/B smoke against the live control
@@ -99,8 +103,13 @@ extern "C" {
 #define TINYLINK_KEY_LEN 32
 
 /* The three Curve25519 identities a Tailscale node carries. They are
- * persisted in the encrypted NVS namespace "tl_keys" so they survive
- * reboots and re-authentications. */
+ * persisted in the NVS namespace "tl_keys" (in the clear, see
+ * docs/SECURITY-MODEL.md) so they survive reboots and
+ * re-authentications. The machine and node keys are the stored ones;
+ * the disco key is derived from the stored one and TINYLINK_CAPVER
+ * (keys_disco.h, 1.4.21): a firmware with another capver shows the
+ * tailnet another DiscoKey, which is what makes control hand the peers
+ * the new capver at once. */
 typedef struct {
     uint8_t machine_priv[TINYLINK_KEY_LEN]; /* ts2021 Noise IK static (M1)  */
     uint8_t machine_pub[TINYLINK_KEY_LEN];

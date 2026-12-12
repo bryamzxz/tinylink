@@ -169,11 +169,31 @@ the sensor logs in CHANGELOG.md.
     from the nightly restart. In between the probe in `wg_netif` held
     the pair on the classical handshake (5 s late at every rekey, the
     third INIT of a cold burst). With a peer that never reconnects the
-    window does not close. A peer-visible field that changes with the
-    firmware (a `Hostinfo.Services` entry for the `/stats` responder,
-    say — a real client's `Services` change at every restart) would
-    probably make control send the peers a full node at once: untested,
-    and an owner decision, it changes what the tailnet sees of the node.
+    window does not close. **Closed in 1.4.21**: tried on the sensor
+    (2026-12-11), a `Hostinfo.Services` entry is not passed on to the
+    peers at all and a capver change alone waits for a general refresh
+    (275–989 s), but a node with a new DiscoKey goes to every peer in
+    about 3 s — so the DiscoKey is now derived from the NVS key and the
+    capver (`keys_disco.h`, CHANGELOG 1.4.21). What that left:
+    - **The peer's own INIT goes unanswered.** A v1.106 peer that sees
+      our DiscoKey change keeps the session and sends an INIT of its
+      own with its next packet (`ScheduleHandshakeOnUserSend`); tinylink
+      is initiator-only, so the peer retries every 5 s (wireguard-go's
+      timers: about 3 hybrid INITs of 1 348 B, dropped here unread and
+      unlogged) and each retry cancels its pending keepalive, until our
+      doubt test, 12 s after its last keepalive, replaces the session
+      (25–31 s after the reset, in each of the four boots that showed a
+      new DiscoKey and got a session). Taking the peer's INIT as the signal to
+      start ours would end it at the first one. Not done: once per
+      capver change, ≈ 2.7 KB of reception and one ping saved, against
+      a new way for an unauthenticated datagram (mac1 is keyed with our
+      public key) to make the device handshake.
+    - **Telemetry through that window, seen from the collector.** The
+      device log and upstream's code say the session carries data all
+      along (the peer does not drop its keys); nobody has counted the
+      samples on the collector's side.
+    - **headscale.** A DiscoKey change is a peer change there too
+      (`PeerChangeFromMapRequest`); not measured.
   - **A 4.3-s stall inside the initial netmap body**, once (first boot
     at capver 152, 27.6 KB body, stalled at 20 KB; 1.0 s in the three
     boots after it and in the 148 boots). Not reproduced; the body
@@ -196,6 +216,25 @@ the sensor logs in CHANGELOG.md.
   P-256 and RSA-3072 after 2030 as well; check the published text. When
   the WebPKI chains move (ML-DSA, new hierarchies), the client must
   verify them: TLS stack and certificate bundle update.
+
+## Identity keys (`keys.c`, found by the review of 1.4.21, older than it)
+
+- **A stored key longer than 32 bytes stops every boot.**
+  `nvs_get_blob` answers `ESP_ERR_NVS_INVALID_LENGTH` when the blob
+  does not fit the buffer, and `load_one` takes that for a hard NVS
+  fault (no regeneration, `tinylink_init` fails) — the "wrong size →
+  regenerate" its comment promises holds for shorter blobs only.
+  Reproduced on the host over the in-memory NVS of `test_keys_load`.
+  Needs a blob nobody writes today (corruption, a foreign tool).
+- **A half-regenerated machine / node pair can stay.** IDF's
+  `nvs_set_blob` writes at once and `nvs_commit` has nothing left to
+  do. With the machine key missing and the node key present, the new
+  machine key is written, and if the node write then fails (NVS full,
+  power cut) the next boot loads both as good: a new machine key with
+  the old node key, the mix `keys_regen.h` exists to prevent (headscale
+  refuses it for good). Reproduced the same way. A fix writes the pair
+  as one blob, or the node key first under a marker. It writes NVS on
+  the production sensor: needs the owner's OK.
 
 ## Wi-Fi
 
@@ -228,3 +267,29 @@ the sensor logs in CHANGELOG.md.
   instead of waiting for them on the sensor: Wi-Fi drops, WAN stalls,
   DERP and control restarts, flash and heap pressure. Deferred on
   2026-10-29. Needs the QEMU above.
+- **What the collector's outages of 2026-12-11/12 showed** (the sensor's
+  only peer down for 7 h 47 min, then restarting several times in ten
+  minutes; logs `soak1420b_*`, `disco_20261212_T1_*`, `outage_cand_*`):
+  no panic or reset, free heap 148–150 KB with the largest block
+  unchanged for the whole outage, the relay and the map stream up
+  throughout, and after a restart of the peer the session back 110 ms
+  after the netmap update that followed its return (69 s after the
+  first handshake it left unanswered).
+  Open from it:
+  - **The retry rate never falls.** 12 INITs 5 s apart, 30 s off, for
+    as long as the peer is away: 3 690 INITs in 7 h 47 min, 1 537 of
+    them the probe's classical ones — a hybrid INIT is 1 348 B, by the
+    direct path and the relay. Upstream does the same while there is
+    data to send. Control says the peer is offline (the netmap's
+    `Online`), and its update is what brought the session back: a
+    slower rate while it says so is an option, with the cost that a
+    peer control wrongly calls offline is found later.
+  - **A warning per attempt.** 13 053 warning lines in that outage:
+    `telemetry: sendto failed` at every sample (5 358) and `wg_netif:
+    sendto: errno=-1` at every INIT (3 689). The second is the
+    collector's first endpoint, an address inside 100.64.0.0/10 that
+    the sensor cannot reach by its Wi-Fi; whether upstream ever sends
+    to such an endpoint has not been read.
+  - **A dead peer still gets the samples of the first minute.** Until
+    the rekey gives up (12 attempts, 60 s) telemetry goes out under the
+    old keys and is logged as sent.

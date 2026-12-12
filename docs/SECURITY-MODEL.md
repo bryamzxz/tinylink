@@ -36,11 +36,28 @@ We **do not** defend against:
 |-----------------|-------------------------------|--------------------------------|
 | MachineKey      | Noise IK static (ts2021)      | NVS `tl_keys/machine` (32 B)   |
 | NodeKey         | WireGuard static (M2+)        | NVS `tl_keys/node` (32 B)      |
-| DiscoKey        | NaCl-box (DISCO, M3+)         | NVS `tl_keys/disco` (32 B)     |
+| DiscoKey        | NaCl-box (DISCO, M3+)         | derived at boot from NVS `tl_keys/disco` (32 B) and the capver (1.4.21, below) |
 | NLKey           | TKA / network-lock signing    | currently sent as 32 zero bytes (`"nlpub:" + 64 zeros`) — TKA is disabled in M1 and the server tolerates a zero NLKey. M7 hardening swaps in real Ed25519 NLPrivate generation and NVS persistence. |
 | Tailscale auth key (`tskey-auth-…`) | one-time register | NVS `tl_creds/auth_key` (str)  |
 | WiFi PSK        | local network association     | NVS `tl_creds/wifi_pass` (str) |
 | Pinned control plane pub | TOFU pin               | NVS `tl_pin/control_pub` (32 B)|
+
+**The DiscoKey is derived (1.4.21).** NVS holds one 32-byte disco
+secret, generated once. The key the node uses and advertises is
+`BLAKE2s-256(key = that secret, "tinylink disco v1" || capver LE32)`,
+clamped (`keys_disco.h`) — one per capver the firmware has advertised,
+so that a firmware change of capver reaches the peers at once
+(`PROTOCOL.md`, "Telling the peers"). Keyed BLAKE2s is used as a PRF:
+the public keys of two capvers, and the private key of one if it
+leaked from RAM, say nothing about the others or about the NVS secret.
+An image older than 1.4.21 uses the NVS secret itself as its DISCO
+key, so the same 32 bytes are an X25519 scalar there and a BLAKE2s key
+here; no relation between the two uses is known. Whoever reads the
+flash has the secret and every key derived from it, as before (next
+paragraph). `keys_load_or_generate` returns all zeroes on any error,
+and the key block of the keyed hash is erased; what a hash leaves in
+dead stack frames is not (the same residue as every other key use in
+the tree, see the handshake's below).
 
 **At-rest key storage — NOT currently encrypted.** The keys are read and
 written through the plain default NVS partition (`keys.c` calls

@@ -34,7 +34,7 @@ TARGETS := test_blake2s test_curve25519 test_x25519 test_mapresp \
            test_hkdf_noise test_wg_handshake test_wg_transport \
            test_wg_demux test_wg_timers test_wg_path test_disco test_stun test_tls_io test_derp \
            test_disco_handler test_disco_prober test_retry_after \
-           test_backoff test_keys_regen test_stun_boot test_skip_value test_jsmn_split \
+           test_backoff test_keys_regen test_keys_disco test_keys_load test_stun_boot test_skip_value test_jsmn_split \
            test_tai64n test_nacl_box test_tsmp test_tl_date test_stats test_noise_ik \
            test_http1 test_ctrl_json test_ts2021 test_hpack test_h2_core test_tls_resume \
            test_addr test_wifi_hint test_wifi_psk test_pwr_diag test_tlm_sched test_tls_offer \
@@ -74,6 +74,22 @@ test_backoff: test_backoff.c $(TL_INC)/backoff.h
 # Pure identity-regeneration policy (headscale 1:1 NodeKey/MachineKey). Header-only.
 test_keys_regen: test_keys_regen.c $(TL_SRC)/keys_regen.h
 	$(CC) $(CFLAGS) -I$(TL_SRC) -o $@ test_keys_regen.c
+
+# The advertised DISCO key = f(NVS key, capver) (keys_disco.h, 1.4.21):
+# known answers from Python's blake2s and X25519.
+test_keys_disco: test_keys_disco.c $(TL_SRC)/keys_disco.h $(CRYPTO)/blake2s.c \
+                 $(CRYPTO)/curve25519.c $(CRYPTO)/curve25519_fiat32.c $(CRYPTO)/secure_zero.h
+	$(CC) $(CFLAGS) -I$(TL_SRC) -I$(CRYPTO) -o $@ test_keys_disco.c $(CRYPTO)/blake2s.c \
+	    $(CRYPTO)/curve25519.c $(CRYPTO)/curve25519_fiat32.c
+
+# keys.c itself over an in-memory NVS with fault injection
+# (host_include/nvs.h): what is stored, what is shown, what a failure leaves.
+test_keys_load: test_keys_load.c $(TL_SRC)/keys.c $(TL_SRC)/keys.h $(TL_SRC)/keys_disco.h \
+                $(TL_SRC)/keys_regen.h $(TL_INC)/tinylink.h $(CRYPTO)/blake2s.c \
+                $(CRYPTO)/curve25519.c $(CRYPTO)/curve25519_fiat32.c \
+                host_include/nvs.h host_include/esp_err.h host_include/esp_log.h
+	$(CC) $(CFLAGS) -I$(TL_SRC) -I$(TL_INC) -I$(CRYPTO) -Ihost_include -o $@ test_keys_load.c \
+	    $(TL_SRC)/keys.c $(CRYPTO)/blake2s.c $(CRYPTO)/curve25519.c $(CRYPTO)/curve25519_fiat32.c
 
 # Boot STUN probe hand-off (round 1.3.5): every interleaving of the
 # probe task and the waiter. Header-only.
@@ -579,7 +595,7 @@ test: test_blake2s.run test_curve25519.run test_x25519.run test_mapresp.run \
       test_hkdf_noise.run test_wg_handshake.run test_wg_transport.run \
       test_wg_demux.run test_wg_hybrid.run test_wg_timers.run test_wg_path.run test_disco.run test_stun.run test_tls_io.run \
       test_derp.run test_disco_handler.run test_disco_prober.run \
-      test_retry_after.run test_backoff.run test_keys_regen.run test_stun_boot.run \
+      test_retry_after.run test_backoff.run test_keys_regen.run test_keys_disco.run test_keys_load.run test_stun_boot.run \
       test_skip_value.run test_jsmn_split.run test_tai64n.run \
       test_nacl_box.run test_tsmp.run test_tl_date.run test_stats.run test_noise_ik.run \
       test_http1.run test_ctrl_json.run test_ts2021.run test_hpack.run test_h2_core.run \
@@ -692,6 +708,10 @@ test_backoff.run: test_backoff
 
 test_keys_regen.run: test_keys_regen
 	$(RUNNER) ./test_keys_regen
+test_keys_disco.run: test_keys_disco
+	$(RUNNER) ./test_keys_disco
+test_keys_load.run: test_keys_load
+	$(RUNNER) ./test_keys_load
 
 test_stun_boot.run: test_stun_boot
 	$(RUNNER) ./test_stun_boot

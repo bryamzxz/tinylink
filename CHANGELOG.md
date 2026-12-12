@@ -39,6 +39,100 @@ below says what ran on the host, in QEMU and on the sensor.
 
 <!-- 1.4.x entries: newest first -->
 
+#### 1.4.21 — the DiscoKey follows the capver, so the peers hear of a firmware change at once
+
+- **The problem** (1.4.19, 1.4.20): a capver is a promise to the peers —
+  a peer picks the handshake kind from the `Cap` *its* netmap holds for
+  us — and Tailscale's control handed the sensor's new capver to a peer
+  only when that peer reopened its own map stream: over two hours for
+  a workstation, six for the collector. The probe of 1.4.19 held the
+  tunnel on the classical handshake meanwhile. The other direction had
+  no cover at all: an image without the probe (anything before 1.4.19,
+  capver 148) flashed over 1.4.20 would send classical INITs to a peer
+  still told 152, which answers none, until control's next refresh of
+  that peer — minutes to hours.
+- **What makes control tell the peers**, tried on the sensor with
+  scratch images while a v1.106 workstation logged its own IPN bus
+  (2026-12-11, `~/tinylink-backups` `capprop_*`; table in
+  `docs/PROTOCOL.md`): a capver change alone arrived inside a general
+  refresh 275, 989 and 291 s later; a new `Hostinfo.Services` entry
+  never (5 min watched); **a new DiscoKey took the whole node — `Cap`,
+  endpoints, key — to the peer in 2.8, 2.9, 3.1 and about 4 s**, four
+  boots of four, within half a second of the device's first MapRequest. tailscaled gets this for free: it makes a new DiscoKey at
+  every start. tinylink keeps one in NVS, so that a reboot is not a new
+  node to anybody.
+- **The change** (`keys_disco.h`, `keys.c`): the DiscoKey the node uses
+  and advertises is derived at boot from the NVS key and the capver the
+  build advertises,
+  `BLAKE2s-256(key = NVS key, "tinylink disco v1" || capver LE32)`,
+  clamped. The same firmware shows the same DiscoKey at every boot (a
+  reboot costs the peers nothing, as before); a firmware with another
+  capver shows another one; an image older than 1.4.21 shows the NVS
+  key itself, so a rollback to one is announced too. Nothing is written:
+  NVS keeps the key it always had, and the derivation takes the place
+  of nothing — the boot still does one X25519 for the disco key (the
+  NVS key's public half is no longer computed).
+- **What the peer does with a new DiscoKey**, read in upstream v1.106.4
+  (`nodeBackend.discoChanged` → `MarkDevicePeerForHandshake` →
+  wireguard-go's `ScheduleHandshakeOnUserSend`): it keeps the session
+  and sends an INIT of its own with its next packet. An initiator-only
+  node never answers it; the peer's retries cancel its keepalives, the
+  12-s answer window lapses and the doubt's test handshake replaces the
+  session. On the sensor, each of the four boots that showed a new
+  DiscoKey and got a session had one `doubt test`, 25–31 s after the
+  reset, answered in 50–100 ms; none of the seven boots that kept their
+  DiscoKey had one in their first 50 s. The note of 2026-12-11 that the collector "stopped
+  answering on the new session" and telemetry was lost was a reading of
+  that doubt line, not a measurement: by upstream's code the session
+  carries data throughout. Not counted on the collector's side
+  (`docs/BACKLOG.md`).
+- **On the sensor** (2026-12-12, `~/tinylink-backups` `disco_20261212_*`;
+  seconds from the reset, got-ip 1.6 s after it):
+
+  | step | the peer had the new node | first INIT | session up |
+  |------|---------------------------|------------|------------|
+  | 1.4.20 → 1.4.21, capver 152 both (DiscoKey NVS → derived) | 2.9 s | answered | 2.5 s, hybrid |
+  | 1.4.21 again, two boots | no change, as intended | answered | 0.89 and 0.81 s after got-ip, hybrid |
+  | 1.4.21 → a 1.4.17 image, capver 152 → 148 (no probe, retry at 5 s) | 2.9 s | unanswered | 7.9 s, classical (second INIT) |
+  | that image → 1.4.21, capver 148 → 152 | 2.9 s | unanswered | 4.5 s, hybrid (the 2-s retry; no probe) |
+
+  The same step up on 2026-12-10, without a DiscoKey change, had no
+  hybrid session for six hours; the step down, to an image without the
+  probe, would have had no session until control's next refresh.
+  1.4.20 the same night, three boots: session 1.12, 0.84 and 1.03 s
+  after got-ip. The collector restarted several times during the night
+  for reasons of its own (the owner was repairing it); a second and a
+  third reboot of the candidate fell into one of those outages and are
+  not in the table.
+- **Independent review** of the diff (code only): **no blocker.** Every
+  path of `keys_load_or_generate` traced and run over an in-memory NVS
+  with fault injection, under ASan / UBSan: NVS always keeps the
+  generated key, the node always shows the derived one with its public
+  half, a failed load returns all zeroes, the derivation cannot run
+  twice (both callers in `tinylink.c` checked), no consumer caches
+  anything made from the device's own disco key across a boot (warm
+  record, RTC records, shared-key caches). The known answers were
+  recomputed with Python's `blake2s` and a separate X25519. Taken from
+  it: that harness, now `test_keys_load` (it fails on a build without
+  the derivation, 7 checks, and on one that does not zero on failure,
+  5); the key block of a keyed BLAKE2s is now erased, as the reference
+  implementation does (`blake2s_init_key` — until now its keys were
+  mac1's, public). Two defects it found in `keys.c` are older than this
+  change and are in `docs/BACKLOG.md`: a stored key longer than 32 B
+  stops every boot, and a half-regenerated machine / node pair can
+  stay.
+- **Measured**: image 770 832 B (+272), no RAM; `keys_load_or_generate`
+  112 B of stack (+48; the BLAKE2s chain under it, 480 B, is shallower
+  than the X25519 one that was already there, 1 040 B; the main task's
+  high-water mark on the sensor is unchanged, 5 112 B free of 8 192). Host suite 3 104 checks locally, 3 099
+  on CI (+29: `test_keys_disco` 14 — known answers for capver 152, 148,
+  0 and 2³²−1 and two public halves, in place = out of place, one key
+  per capver over 100–255, every one clamped; `test_keys_load` 15); CI
+  floor 3 099.
+- **Not changed**: the probe (it covers a control that delays or
+  withholds the update, and headscale before 0.29.8), the machine and
+  node keys, NVS.
+
 #### 1.4.20 — a relay connection that dies no longer keeps its send queue
 
 - **Found in the 1.4.19 soak** (2026-12-10, sensor, 4 h 22 min, no panic

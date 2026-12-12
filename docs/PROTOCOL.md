@@ -289,25 +289,82 @@ lagging netmap turns hybrid at the first rekey after the peer is told
 (≤ 2 minutes), and until then every rekey completes 5 s late on the old
 keys. Tailscale's control tells a peer when the peer reopens its own map
 stream (measured on the sensor's bump: six hours, until the collector's
-nightly restart). Once a handshake of the netmap's kind completes, that kind is
+nightly restart) — or at once when our DiscoKey changes, which since
+1.4.21 it does with the capver (below). Once a handshake of the netmap's kind completes, that kind is
 confirmed and is the only one sent, as upstream; the confirmation is
 withdrawn at start, on a rule change, on a new peer key and when a cold
 burst exhausts its budget (it survives a rekey that gives up: after a
 bad-path episode the cold burst spends every attempt on the kind known
 to work). A build below capver 152 never probes.
 
-What this changes and what it does not: the session is always of a kind
-the *responder's* control data names for us at that moment — it answers
-no other. While that is "classical", upstream would have no session and
-this device has a classical one, as every session was before capver
-152; whoever can delay control's updates to the peer stretches that
-window, and control can hold it open (its trust model,
-`SECURITY-MODEL.md`). An attacker on the path who drops our hybrid INITs
-obtains a classical INIT that the peer drops, and a classical INIT
-carries nothing a hybrid one does not (the static and the timestamp are
-sealed under X25519-derived keys in both). The log names the kind of
-every session (`[hybrid-pq]` or nothing) and warns when the peer
-answered the kind the netmap does not name.
+**Telling the peers (1.4.21).** What makes Tailscale's control send a
+peer our node again, tried on the sensor with a v1.106 peer watching
+its own IPN bus (2026-12-11/12, scratch images):
+
+| what changed at the boot | new DiscoKey? | the peer had the new node after |
+|---|---|---|
+| capver 148 → 152 (2026-12-10) | no | over 2 h (when its own stream reopened); the collector: 6 h |
+| capver 152 → 151 | no | 275 s, inside a general refresh |
+| a `Hostinfo.Services` entry | no | never (5 min watched) |
+| capver 151 → 152 | no | 989 s, inside a general refresh |
+| capver 152 → 151 | no | 291 s, inside a general refresh |
+| DiscoKey only | yes | 2.8 s |
+| DiscoKey only | yes | 2.9 s |
+| capver 151 → 152 and DiscoKey | yes | 3.1 s |
+| DiscoKey only (back to the NVS key) | yes | about 4 s |
+| DiscoKey only (first boot of 1.4.21 over 1.4.20) | yes | 2.9 s |
+| 1.4.21 → a 1.4.17 image: capver 152 → 148, DiscoKey derived → NVS | yes | 2.9 s |
+| that image → 1.4.21: capver 148 → 152, DiscoKey NVS → derived | yes | 2.9 s |
+
+Seconds from the reset; in these boots the device's first MapRequest
+returned 2.5 s after it. A node with a new DiscoKey is passed on whole — `Cap`,
+endpoints, key — at once; nothing else tried is. tailscaled makes a
+new DiscoKey at every start, so its peers always hear of an upgrade at
+once; tinylink keeps one in NVS so that a reboot is not a new node.
+Since 1.4.21 the DiscoKey the node shows is derived from the NVS key
+and the capver (`keys_disco.h`):
+
+    disco_priv = BLAKE2s-256(key = NVS disco key,
+                             "tinylink disco v1" || capver as LE32), clamped
+
+The same firmware shows the same DiscoKey at every boot, a firmware
+with another capver another one, and an image older than 1.4.21 the
+NVS key itself — an upgrade and a rollback are both announced, and
+nothing is written to NVS. The probe above stays for what this does
+not cover: a control that delays or withholds the update, headscale
+before 0.29.8, a peer whose `Cap` is wrong for another reason.
+
+The last two rows are the firmware change this is for, in both
+directions, on the sensor. Down to the capver-148 image (no probe,
+its first retry 5 s after the first INIT): the first classical INIT,
+2.3 s after the reset, went unanswered — the peer still held 152 for
+us — and the second was answered: session up 7.9 s after the reset,
+6.3 s after got-ip. Back up to 1.4.21: the first hybrid INIT
+unanswered, the quick retry 2 s later answered: session up, hybrid,
+4.5 s after the reset, 2.8 s after got-ip, without the probe. On
+2026-12-10 the same step up, without a DiscoKey change, had no hybrid
+session for six hours.
+
+What the peer does with the new DiscoKey (upstream v1.106.4,
+`nodeBackend.discoChanged` → `MarkDevicePeerForHandshake` →
+wireguard-go `ScheduleHandshakeOnUserSend`): it takes the change for a
+restart of ours, and if it holds session keys for us — it does, those
+of the session before our reboot — it sends a handshake INIT of its
+own with its next transport packet: its first keepalive, 10 s after
+the first data of our new session. It does not drop the session. An
+initiator-only node does not answer INITs. The peer retries every 5 s,
+and each retry cancels its pending keepalive (wireguard-go deletes
+that timer on any authenticated send), so 12 s after its last
+keepalive our answer window lapses, the pong puts the path in doubt
+and the doubt's test handshake (`wg_path.h`) replaces the session; the
+peer's retries stop with it. On the sensor, every boot that showed a
+new DiscoKey and got a session — four, classical and hybrid — had
+exactly one `doubt test`, 25–31 s after the reset, answered in
+50–100 ms; none of the seven boots that kept their DiscoKey had one in
+their first 50 s. The samples
+of that window go out on the direct path under keys that, by
+upstream's code, the peer still holds; they have not been counted on
+the collector.
 
 **Wire format** (the classical layout with one field inserted; all
 integers little-endian):

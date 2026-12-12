@@ -170,6 +170,10 @@ int blake2s_init_key(blake2s_state *S, size_t outlen,
         uint8_t block[BLAKE2S_BLOCK_LEN] = {0};
         memcpy(block, key, keylen);
         blake2s_update(S, block, BLAKE2S_BLOCK_LEN);
+        /* The reference implementation burns the key block too. Since
+         * 1.4.21 a long-term secret comes through here (keys_disco.h: the
+         * NVS disco key); until then the keys were mac1's, public. */
+        tl_secure_zero(block, sizeof(block));
     }
     return 0;
 }

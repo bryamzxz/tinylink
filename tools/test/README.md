@@ -70,6 +70,8 @@ test` prints a skip notice and runs everything else (53 fewer OK lines).
 | `test_skip_value`        | `jsmn_skip.h` depth bound; `jsmn_tree_ok` (1.3.4: a pair walk that stays inside the tokens jsmn wrote) | synthetic + 300 000 random vs a bounds-checked walk |
 | `test_backoff`           | `backoff.h` ladder + jitter                           | synthetic |
 | `test_keys_regen`        | `keys_regen.h` identity regeneration policy           | 8 combinations |
+| `test_keys_disco`        | `keys_disco.h` the advertised DiscoKey = keyed BLAKE2s(NVS key, label, capver), clamped (1.4.21): in place, one key per capver, never the NVS key | Python `hashlib.blake2s` + `cryptography` X25519 known answers (capver 152, 148, 0, 2³²−1) |
+| `test_keys_load`         | `keys.c` itself (1.4.21): NVS keeps the generated disco key, the node shows the derived one with its public half, a reboot writes nothing, machine / node regenerate as a unit, every failure returns all zeroes | in-memory NVS with fault injection (`host_include/nvs.h`) |
 | `test_jsmn_split`        | `jsmn_split.h` shallow object/array splitter; `tl_jsplit_scan_*` (its byte-at-a-time form, 1.3.4) | synthetic incl. depth bound; 200 000 random strings scan vs `tl_jsplit_value` |
 | `test_tai64n`            | `wg_proto.c` TAI64N floor / reservation / persist     | synthetic |
 | `test_stats`             | `tl_bootstat.h` RTC boot counters, `stats_json.h` /stats worst case vs buffer | synthetic + jsmn validity |
